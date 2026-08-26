@@ -62,7 +62,8 @@ export async function extractDocxModel(blob: Blob, limit = 100): Promise<DocxMod
   const headers = await zipTexts(zip, paths.filter((path) => /^word\/header\d+\.xml$/.test(path)));
   const footers = await zipTexts(zip, paths.filter((path) => /^word\/footer\d+\.xml$/.test(path)));
   const properties = await readCoreProperties(zip);
-  const warnings = compatibilityWarnings(documentXml, paths);
+  const comments = countXmlTag(await optionalZipText(zip, 'word/comments.xml'), 'w:comment');
+  const warnings = compatibilityWarnings(documentXml, paths, comments);
   return {
     paragraphs,
     headings: paragraphs.filter((paragraph) => paragraph.headingLevel).map((paragraph) => ({ level: paragraph.headingLevel!, text: paragraph.text })),
@@ -71,7 +72,7 @@ export async function extractDocxModel(blob: Blob, limit = 100): Promise<DocxMod
     footers: footers.map((xml) => elementText(parseXml(xml, 'footer').documentElement)).filter(Boolean),
     sections: document.getElementsByTagName('w:sectPr').length,
     images: paths.filter((path) => path.startsWith('word/media/')).length,
-    comments: countXmlTag(await optionalZipText(zip, 'word/comments.xml'), 'w:comment'),
+    comments,
     footnotes: Math.max(0, countXmlTag(await optionalZipText(zip, 'word/footnotes.xml'), 'w:footnote') - 2),
     trackedChanges: (documentXml.match(/<w:(?:ins|del)\b/g) ?? []).length,
     properties,
@@ -303,7 +304,7 @@ function countXmlTag(xml: string, tag: string) {
   return (xml.match(new RegExp(`<${tag}\\b`, 'g')) ?? []).length;
 }
 
-function compatibilityWarnings(xml: string, paths: string[]) {
+function compatibilityWarnings(xml: string, paths: string[], comments: number) {
   const checks: Array<[boolean, string]> = [
     [xml.includes('<w:altChunk'), 'Alternative content blocks may not survive semantic formatting.'],
     [xml.includes('<w:pict') || xml.includes('<v:textbox'), 'Legacy drawings or text boxes need visual review.'],
@@ -311,7 +312,7 @@ function compatibilityWarnings(xml: string, paths: string[]) {
     [xml.includes('<w:instrText'), 'Fields may become static after semantic formatting.'],
     [/<w:(?:ins|del)\b/.test(xml), 'Tracked changes are present.'],
     [paths.some((path) => path.startsWith('word/embeddings/')), 'Embedded Office objects are present.'],
-    [paths.includes('word/comments.xml'), 'Comments are present.'],
+    [comments > 0, 'Comments are present.'],
   ];
   return checks.filter(([present]) => present).map(([, warning]) => warning);
 }

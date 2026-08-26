@@ -34,6 +34,13 @@ describe('WebMCP tool surface', () => {
     expect(convertTool.inputSchema.properties.format.enum).toEqual(expect.arrayContaining([
       'pdf', 'docx', 'html', 'markdown', 'text',
     ]));
+    const renderTool = registerTool.mock.calls.find(([tool]) => tool.name === 'render_preview')?.[0];
+    const workspaceTool = registerTool.mock.calls.find(([tool]) => tool.name === 'workspace_file')?.[0];
+    expect(renderTool.annotations.readOnlyHint).toBe(true);
+    const historyBefore = JSON.parse((await workspaceTool.execute({ action: 'history' })).content[0].text);
+    await renderTool.execute({});
+    const historyAfter = JSON.parse((await workspaceTool.execute({ action: 'history' })).content[0].text);
+    expect(historyAfter).toHaveLength(historyBefore.length);
 
     await userEvent.click(screen.getByRole('button', { name: /quarterly-sales\.xlsx/i }));
     await waitFor(() => {

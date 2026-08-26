@@ -567,12 +567,13 @@ export function Workbench() {
       await recordOperation(
         "validate",
         result.warnings.length
-          ? `Validation found ${result.warnings.length} warning${result.warnings.length > 1 ? "s" : ""}`
+          ? `Validation passed with ${result.warnings.length} compatibility warning${result.warnings.length > 1 ? "s" : ""}`
           : "Validation passed",
         actor,
       );
       return {
-        passed: result.warnings.length === 0,
+        passed: true,
+        status: result.warnings.length ? "valid_with_warnings" : "valid",
         warnings: result.warnings,
       };
     },
@@ -796,8 +797,17 @@ export function Workbench() {
           document
             .querySelector(".preview-panel")
             ?.scrollIntoView({ behavior: "smooth", block: "start" });
-          await recordOperation("preview", `Rendered the preview for ${activeFile?.name ?? "the selected file"}`, "agent");
-          return inspection;
+          return {
+            file: activeFile
+              ? { id: activeFile.id, name: activeFile.name, kind: activeFile.kind, version: activeFile.version }
+              : null,
+            renderMode: activeFile?.demo
+              ? "demo"
+              : activeFile && ["docx", "pdf", "image", "media"].includes(activeFile.kind)
+                ? "binary"
+                : "semantic",
+            inspection,
+          };
         },
       },
     ];
@@ -811,7 +821,6 @@ export function Workbench() {
     inspectActive,
     inspection,
     patchActive,
-    recordOperation,
     selectFile,
     undo,
     validateActive,
@@ -1498,6 +1507,88 @@ function Preview({
 }
 
 function RealFilePreview({ file, inspection }: { file: WorkspaceFile; inspection: Inspection }) {
+  const sourceKey = `${file.id}:${file.version}`;
+  const [source, setSource] = useState<{
+    key: string;
+    blob?: Blob;
+    objectUrl?: string;
+    error?: string;
+  }>();
+  const currentSource = source?.key === sourceKey ? source : undefined;
+  const blob = currentSource?.blob;
+  const objectUrl = currentSource?.objectUrl;
+  const previewError = currentSource?.error;
+
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | undefined;
+    getFileBlob(file.id, file.version)
+      .then((next) => {
+        if (!next) throw new Error("This version has no local binary to preview.");
+        if (file.kind !== "docx") {
+          if (typeof URL.createObjectURL !== "function") {
+            throw new Error("This browser cannot create a local preview URL.");
+          }
+          createdUrl = URL.createObjectURL(next);
+        }
+        if (active) {
+          setSource({ key: sourceKey, blob: next, objectUrl: createdUrl });
+        } else if (createdUrl) {
+          URL.revokeObjectURL(createdUrl);
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setSource({ key: sourceKey, error: error instanceof Error ? error.message : String(error) });
+        }
+      });
+    return () => {
+      active = false;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [file.id, file.kind, file.version, sourceKey]);
+
+  if (file.kind === "docx") {
+    return <DocxBinaryPreview file={file} blob={blob} error={previewError} />;
+  }
+
+  if (file.kind === "pdf") {
+    return (
+      <article className="binary-preview pdf-live-preview" aria-label="Live local PDF preview">
+        <BinaryPreviewHeader file={file} label="PDF · BROWSER RENDER" />
+        {previewError ? <p className="preview-error">{previewError}</p> : objectUrl ? (
+          <iframe title={`${file.name} PDF preview`} src={`${objectUrl}#toolbar=0&navpanes=0&view=FitH`} />
+        ) : <p className="preview-loading">Loading the local PDF…</p>}
+      </article>
+    );
+  }
+
+  if (file.kind === "image") {
+    return (
+      <article className="binary-preview image-live-preview" aria-label="Live local image preview">
+        <BinaryPreviewHeader file={file} label="IMAGE · BROWSER DECODE" />
+        {previewError ? <p className="preview-error">{previewError}</p> : objectUrl ? (
+          // eslint-disable-next-line @next/next/no-img-element -- object URLs are local and cannot use the image optimizer.
+          <img src={objectUrl} alt={`${file.name} local preview`} />
+        ) : <p className="preview-loading">Decoding the local image…</p>}
+      </article>
+    );
+  }
+
+  if (file.kind === "media") {
+    const video = file.mime.startsWith("video/");
+    return (
+      <article className="binary-preview media-live-result" aria-label="Live local media preview">
+        <BinaryPreviewHeader file={file} label={`${video ? "VIDEO" : "AUDIO"} · NATIVE PLAYBACK`} />
+        {previewError ? <p className="preview-error">{previewError}</p> : objectUrl ? (
+          video
+            ? <video controls preload="metadata" src={objectUrl}>Your browser cannot play this video.</video>
+            : <audio controls preload="metadata" src={objectUrl}>Your browser cannot play this audio.</audio>
+        ) : <p className="preview-loading">Preparing local playback…</p>}
+      </article>
+    );
+  }
+
   return (
     <article className="artifact-card text-preview" aria-label="Parsed local file preview">
       <div className="artifact-kicker">{file.kind.toUpperCase()} · LIVE LOCAL RESULT</div>
@@ -1509,6 +1600,74 @@ function RealFilePreview({ file, inspection }: { file: WorkspaceFile; inspection
         ))}
       </div>
       <pre>{inspection.preview ?? "Choose Inspect or Extract to build a local preview."}</pre>
+    </article>
+  );
+}
+
+function BinaryPreviewHeader({ file, label }: { file: WorkspaceFile; label: string }) {
+  return (
+    <header className="binary-preview-header">
+      <div>
+        <span>{label}</span>
+        <strong>{file.name}</strong>
+      </div>
+      <small>{formatBytes(file.size)} · v{file.version}</small>
+    </header>
+  );
+}
+
+function DocxBinaryPreview({
+  file,
+  blob,
+  error,
+}: {
+  file: WorkspaceFile;
+  blob?: Blob;
+  error?: string;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const renderKey = `${file.id}:${file.version}`;
+  const [renderState, setRenderState] = useState<{ key: string; error?: string }>();
+  const currentRenderState = renderState?.key === renderKey ? renderState : undefined;
+  const renderError = currentRenderState?.error;
+  const rendering = Boolean(!error && (!blob || !currentRenderState));
+
+  useEffect(() => {
+    let active = true;
+    const container = containerRef.current;
+    if (!blob || !container) return;
+    container.replaceChildren();
+    import("docx-preview")
+      .then(({ renderAsync }) => renderAsync(blob, container, undefined, {
+        breakPages: true,
+        ignoreHeight: false,
+        ignoreWidth: false,
+        renderComments: true,
+        renderFooters: true,
+        renderHeaders: true,
+      }))
+      .then(() => {
+        if (active) setRenderState({ key: renderKey });
+      })
+      .catch((nextError) => {
+        if (!active) return;
+        setRenderState({
+          key: renderKey,
+          error: nextError instanceof Error ? nextError.message : String(nextError),
+        });
+      });
+    return () => {
+      active = false;
+      container.replaceChildren();
+    };
+  }, [blob, renderKey]);
+
+  return (
+    <article className="binary-preview docx-live-preview" aria-label="Live local DOCX preview">
+      <BinaryPreviewHeader file={file} label="DOCX · LOCAL PAGE RENDER" />
+      {error || renderError ? <p className="preview-error">{error ?? renderError}</p> : null}
+      {rendering && !error && !renderError ? <p className="preview-loading">Rendering DOCX pages locally…</p> : null}
+      <div ref={containerRef} className="docx-render-root" />
     </article>
   );
 }

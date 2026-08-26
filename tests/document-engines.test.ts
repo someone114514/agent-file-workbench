@@ -39,6 +39,8 @@ describe('DOCX document engine', () => {
     expect(model.headings).toEqual([{ level: 1, text: 'Quarterly report' }]);
     expect(model.tables[0].rows).toEqual([['Region', 'Revenue']]);
     expect(model.paragraphs.some((paragraph) => paragraph.text === 'Hello World')).toBe(true);
+    expect(model.comments).toBe(0);
+    expect(model.warnings).not.toContain('Comments are present.');
   });
 
   it('replaces text across DOCX runs and appends paragraphs', async () => {

@@ -920,6 +920,103 @@ button:focus-visible {
   border: 1px solid #dfe4ec;
   box-shadow: 0 4px 20px rgba(42, 53, 75, 0.1);
 }
+.binary-preview {
+  width: min(920px, 100%);
+  min-height: 520px;
+  align-self: flex-start;
+  overflow: hidden;
+  border: 1px solid #d5dce7;
+  border-radius: 10px;
+  background: #f7f9fc;
+  box-shadow: 0 6px 24px rgba(42, 53, 75, 0.12);
+}
+.binary-preview-header {
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: white;
+}
+.binary-preview-header > div {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.binary-preview-header span {
+  color: #5270bc;
+  font-size: 8px;
+  font-weight: 750;
+  letter-spacing: 0.11em;
+}
+.binary-preview-header strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.binary-preview-header small,
+.preview-loading,
+.preview-error {
+  color: var(--muted-ink);
+  font-size: 9px;
+}
+.preview-loading,
+.preview-error {
+  margin: 0;
+  padding: 14px 16px;
+}
+.preview-error {
+  color: #9f3030;
+  background: #fff3f3;
+}
+.docx-render-root {
+  min-height: 640px;
+  padding: 24px;
+  overflow: auto;
+}
+.docx-render-root .docx-wrapper {
+  padding: 0 !important;
+  background: transparent !important;
+}
+.docx-render-root .docx {
+  margin: 0 auto 24px !important;
+  box-shadow: 0 4px 18px rgba(35, 47, 70, 0.14) !important;
+}
+.pdf-live-preview iframe {
+  width: 100%;
+  height: min(76vh, 820px);
+  min-height: 640px;
+  display: block;
+  border: 0;
+  background: #525659;
+}
+.image-live-preview {
+  min-height: 0;
+}
+.image-live-preview img {
+  width: 100%;
+  max-height: min(76vh, 820px);
+  display: block;
+  object-fit: contain;
+  background: repeating-conic-gradient(#eef1f5 0 25%, #fff 0 50%) 50% / 20px 20px;
+}
+.media-live-result {
+  min-height: 0;
+}
+.media-live-result video {
+  width: 100%;
+  max-height: min(72vh, 760px);
+  display: block;
+  background: #111827;
+}
+.media-live-result audio {
+  width: calc(100% - 32px);
+  display: block;
+  margin: 42px 16px;
+}
 .artifact-kicker {
   color: #5270bc;
   font-size: 8px;
@@ -1248,6 +1345,19 @@ button:focus-visible {
   }
   .artifact-card {
     padding: 28px 22px;
+  }
+  .binary-preview {
+    border-radius: 7px;
+  }
+  .docx-render-root {
+    min-height: 520px;
+    padding: 10px;
+  }
+  .docx-render-root .docx-wrapper {
+    transform-origin: top center;
+  }
+  .pdf-live-preview iframe {
+    min-height: 570px;
   }
   .pdf-sheet {
     padding: 34px 28px;
