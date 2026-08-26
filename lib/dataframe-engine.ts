@@ -1,6 +1,4 @@
 import type { WorkspaceFile } from './types';
-import duckdbWorkerSource from '@duckdb/duckdb-wasm/dist/duckdb-browser-mvp.worker.js?raw';
-import duckdbWasm from '@duckdb/duckdb-wasm/dist/duckdb-mvp.wasm?url';
 
 export type DataFilter = {
   column: string;
@@ -186,11 +184,13 @@ async function getDatabase() {
 
 async function createDatabase() {
   const duckdb = await import('@duckdb/duckdb-wasm');
-  const workerUrl = URL.createObjectURL(new Blob([duckdbWorkerSource], { type: 'text/javascript' }));
+  const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
+  if (!bundle.mainWorker) throw new Error('DuckDB could not select a browser worker bundle.');
+  const workerUrl = URL.createObjectURL(new Blob([`importScripts(${JSON.stringify(bundle.mainWorker)});`], { type: 'text/javascript' }));
   const worker = new Worker(workerUrl);
   const database = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
   try {
-    await database.instantiate(new URL(duckdbWasm, window.location.href).toString());
+    await database.instantiate(bundle.mainModule, bundle.pthreadWorker);
   } finally {
     URL.revokeObjectURL(workerUrl);
   }
