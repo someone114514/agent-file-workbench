@@ -44,11 +44,20 @@ import {
   formatDocx,
   inspectBlob,
   organizePdf,
-  replaceDocxText,
   transformImage,
   transformText,
   type DocumentPreset,
 } from "../lib/engines";
+import {
+  convertDocx,
+  convertTextToDocx,
+  extractPdfPages,
+  mergeDocx,
+  mergePdfs,
+  patchDocx,
+  patchPdf,
+  type DocumentPatch,
+} from "../lib/document-engines";
 import {
   FILE_ACCEPT,
   detectFileKind,
@@ -144,6 +153,11 @@ export function Workbench() {
   const [mobileFiles, setMobileFiles] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [supportsWebMCP, setSupportsWebMCP] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [replacementText, setReplacementText] = useState("");
+  const [documentText, setDocumentText] = useState("");
+  const [pageText, setPageText] = useState("");
+  const [pageOrder, setPageOrder] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const activeFile = files.find((file) => file.id === activeId) ?? files[0];
 
@@ -219,6 +233,7 @@ export function Workbench() {
       actor: OperationRecord["actor"] = "human",
       output?: Blob,
       changes?: Partial<WorkspaceFile>,
+      warnings?: string[],
     ) => {
       if (!activeFile) return;
       const fromVersion = activeFile.version;
@@ -242,6 +257,7 @@ export function Workbench() {
         fromVersion,
         toVersion,
         timestamp: Date.now(),
+        warnings,
       };
       if (!activeFile.demo) await saveHistory(record);
       setFiles((current) =>
@@ -327,14 +343,27 @@ export function Workbench() {
         return { kind: activeFile.kind, summary: result.title, text: result.preview, warnings: result.warnings };
       }
       const result = await extractContent(activeFile, blob, limit);
+      const facts = result.document
+        ? [
+            { label: "Paragraphs", value: String(result.document.paragraphs.length) },
+            { label: "Headings", value: String(result.document.headings.length) },
+            { label: "Tables", value: String(result.document.tables.length) },
+            { label: "Images", value: String(result.document.images) },
+          ]
+        : result.pdf
+          ? [
+              { label: "Pages", value: String(result.pdf.pages.length) },
+              { label: "Forms", value: result.pdf.hasForm ? "Present" : "None" },
+            ]
+          : result.columns
+            ? [
+                { label: "Rows", value: String(result.rows?.length ?? 0) },
+                { label: "Columns", value: String(result.columns.length) },
+              ]
+            : [{ label: "Characters", value: String(result.text?.length ?? 0) }];
       setInspection({
         title: "Content extraction",
-        facts: result.columns
-          ? [
-              { label: "Rows", value: String(result.rows?.length ?? 0) },
-              { label: "Columns", value: String(result.columns.length) },
-            ]
-          : [{ label: "Characters", value: String(result.text?.length ?? 0) }],
+        facts,
         warnings: result.warnings,
         preview: result.text ?? JSON.stringify(result.rows?.slice(0, 12) ?? [], null, 2),
       });
@@ -361,25 +390,54 @@ export function Workbench() {
   );
 
   const convertActive = useCallback(
-    async (format: string, actor: OperationRecord["actor"] = "human") => {
+    async (format: string, options: { pages?: number[]; fileIds?: string[] } = {}, actor: OperationRecord["actor"] = "human") => {
       if (!activeFile) throw new Error("No file is selected.");
       if (activeFile.demo) throw new Error("Add a local file before creating a converted output.");
       const source = await getFileBlob(activeFile.id, activeFile.version);
       if (!source) throw new Error("The selected version has no local binary.");
       let output: Blob;
       if (activeFile.kind === "docx" && format === "pdf") output = await convertDocxToPdf(source);
+      else if (activeFile.kind === "docx" && format === "docx" && options.fileIds?.length) {
+        const additions: Blob[] = [];
+        for (const fileId of options.fileIds) {
+          const file = files.find((item) => item.id === fileId);
+          if (!file || file.kind !== "docx" || file.demo) throw new Error(`File ${fileId} is not an imported DOCX.`);
+          const blob = await getFileBlob(file.id, file.version);
+          if (!blob) throw new Error(`DOCX ${file.name} has no local binary.`);
+          additions.push(blob);
+        }
+        output = await mergeDocx([source, ...additions]);
+      }
+      else if (activeFile.kind === "docx" && (format === "html" || format === "markdown" || format === "text")) output = await convertDocx(source, format);
+      else if (activeFile.kind === "pdf" && format === "pdf" && options.fileIds?.length) {
+        const additions: Blob[] = [];
+        for (const fileId of options.fileIds) {
+          const file = files.find((item) => item.id === fileId);
+          if (!file || file.kind !== "pdf" || file.demo) throw new Error(`File ${fileId} is not an imported PDF.`);
+          const blob = await getFileBlob(file.id, file.version);
+          if (!blob) throw new Error(`PDF ${file.name} has no local binary.`);
+          additions.push(blob);
+        }
+        output = await mergePdfs([source, ...additions]);
+      }
+      else if (activeFile.kind === "pdf" && format === "pdf") output = await extractPdfPages(source, options.pages);
       else if (activeFile.kind === "table" && (format === "csv" || format === "json")) output = await convertTable(source, activeFile.name, format);
       else if (activeFile.kind === "image" && format === "webp") output = await transformImage(source);
+      else if (activeFile.kind === "text" && format === "docx") output = await convertTextToDocx(source, activeFile.name);
       else if (activeFile.kind === "text" && format === "html") output = await transformText(source, "markdown-to-html");
       else if (activeFile.kind === "text" && format === "markdown") output = await transformText(source, "html-to-markdown");
       else if (activeFile.kind === "text" && format === "json") output = await transformText(source, "format-json");
       else throw new Error(`Conversion from ${activeFile.kind.toUpperCase()} to ${format.toUpperCase()} is not supported.`);
-      const extension = format === "markdown" ? "md" : format;
-      const name = replaceExtension(activeFile.name, extension);
+      const extension = format === "markdown" ? "md" : format === "text" ? "txt" : format;
+      const name = activeFile.kind === "pdf" && format === "pdf"
+        ? `${activeFile.name.replace(/\.pdf$/i, "")}-${options.fileIds?.length ? "merged" : "pages"}.pdf`
+        : activeFile.kind === "docx" && format === "docx"
+          ? `${activeFile.name.replace(/\.docx$/i, "")}-merged.docx`
+        : replaceExtension(activeFile.name, extension);
       const derived = await createDerivedFile(output, name, `Created ${name} from ${activeFile.name}`, actor);
       return { id: derived.id, name: derived.name, kind: derived.kind, bytes: derived.size };
     },
-    [activeFile, createDerivedFile],
+    [activeFile, createDerivedFile, files],
   );
 
   const exportActive = useCallback(
@@ -472,29 +530,33 @@ export function Workbench() {
     [activeFile, recordOperation],
   );
 
-  const replaceActive = useCallback(
-    async (find: string, replacement: string) => {
-      if (!activeFile || activeFile.kind !== "docx")
-        throw new Error("Select a DOCX before replacing text.");
+  const patchActive = useCallback(
+    async (patch: DocumentPatch, actor: OperationRecord["actor"] = "agent") => {
+      if (!activeFile || !["docx", "pdf"].includes(activeFile.kind))
+        throw new Error("Select a DOCX or PDF before patching a document.");
       if (activeFile.demo) {
         await recordOperation(
-          "document_replace",
-          `Replaced “${find}” with “${replacement}”`,
-          "agent",
+          "document_patch",
+          `Applied ${patch.action} to the demo ${activeFile.kind.toUpperCase()}`,
+          actor,
         );
-        return { replacements: 1, demo: true };
+        return { changes: 1, demo: true };
       }
       const source = await getFileBlob(activeFile.id, activeFile.version);
-      if (!source)
-        throw new Error("The selected DOCX version has no local binary.");
-      const output = await replaceDocxText(source, find, replacement);
+      if (!source) throw new Error("The selected document version has no local binary.");
+      const result = activeFile.kind === "docx"
+        ? await patchDocx(source, patch)
+        : await patchPdf(source, patch);
+      const summary = `${patch.action.replaceAll("_", " ")} updated ${result.changes} item${result.changes === 1 ? "" : "s"}`;
       await recordOperation(
-        "document_replace",
-        `Replaced “${find}” with “${replacement}”`,
-        "agent",
-        output,
+        "document_patch",
+        summary,
+        actor,
+        result.blob,
+        undefined,
+        result.warnings,
       );
-      return { replacements: 1, outputBytes: output.size };
+      return { changes: result.changes, outputBytes: result.blob.size, warnings: result.warnings };
     },
     [activeFile, recordOperation],
   );
@@ -655,17 +717,38 @@ export function Workbench() {
       },
       {
         name: "patch_document",
-        description: "Replace literal text in a single DOCX text run and save a new local version.",
+        description: "Patch the selected DOCX or PDF as a new version. DOCX: replace across runs, redact, append, prepend, metadata. PDF: rotate, delete, reorder, watermark, metadata.",
         schema: {
           type: "object",
           properties: {
-            find: { type: "string", minLength: 1, description: "Exact text to find." },
-            replacement: { type: "string", description: "Replacement text." },
+            action: { type: "string", enum: ["replace", "redact", "append", "prepend", "set_properties", "rotate_pages", "delete_pages", "reorder_pages", "watermark"] },
+            find: { type: "string", minLength: 1, description: "Exact text for replace or redact." },
+            replacement: { type: "string", description: "Replacement text for replace." },
+            text: { type: "string", description: "Text for append, prepend, or watermark." },
+            pages: { type: "array", items: { type: "integer", minimum: 1 }, description: "Optional 1-based PDF pages; omitted means all pages." },
+            order: { type: "array", items: { type: "integer", minimum: 1 }, description: "Complete 1-based page order for reorder_pages." },
+            degrees: { type: "integer", enum: [90, 180, 270, -90] },
+            opacity: { type: "number", minimum: 0.05, maximum: 1 },
+            title: { type: "string" },
+            subject: { type: "string" },
+            keywords: { type: "string", description: "Comma-separated keywords." },
           },
-          required: ["find", "replacement"],
+          required: ["action"],
           additionalProperties: false,
         },
-        execute: async ({ find, replacement }) => replaceActive(String(find), String(replacement)),
+        execute: async (args) => patchActive({
+          action: String(args.action) as DocumentPatch["action"],
+          find: args.find == null ? undefined : String(args.find),
+          replacement: args.replacement == null ? undefined : String(args.replacement),
+          text: args.text == null ? undefined : String(args.text),
+          pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
+          order: Array.isArray(args.order) ? args.order.map(Number) : undefined,
+          degrees: args.degrees == null ? undefined : Number(args.degrees),
+          opacity: args.opacity == null ? undefined : Number(args.opacity),
+          title: args.title == null ? undefined : String(args.title),
+          subject: args.subject == null ? undefined : String(args.subject),
+          keywords: args.keywords == null ? undefined : String(args.keywords),
+        }),
       },
       {
         name: "format_document",
@@ -680,14 +763,21 @@ export function Workbench() {
       },
       {
         name: "convert_file",
-        description: "Create a derived local file. Supported paths: DOCX→PDF, table→CSV/JSON, image→WebP, Markdown→HTML, HTML→Markdown, JSON formatting.",
+        description: "Create a derived local file. Supports DOCX→PDF/HTML/Markdown/TXT, semantic DOCX merge, text/HTML/Markdown→DOCX, PDF page extraction/merge, table→CSV/JSON, image→WebP, and text conversions.",
         schema: {
           type: "object",
-          properties: { format: { type: "string", enum: ["pdf", "csv", "json", "webp", "html", "markdown"] } },
+          properties: {
+            format: { type: "string", enum: ["pdf", "docx", "csv", "json", "webp", "html", "markdown", "text"] },
+            pages: { type: "array", items: { type: "integer", minimum: 1 }, description: "For PDF→PDF, optional 1-based pages to extract." },
+            fileIds: { type: "array", items: { type: "string" }, description: "For PDF→PDF or DOCX→DOCX, file IDs to append in order." },
+          },
           required: ["format"],
           additionalProperties: false,
         },
-        execute: async ({ format }) => convertActive(String(format), "agent"),
+        execute: async ({ format, pages, fileIds }) => convertActive(String(format), {
+          pages: Array.isArray(pages) ? pages.map(Number) : undefined,
+          fileIds: Array.isArray(fileIds) ? fileIds.map(String) : undefined,
+        }, "agent"),
       },
       {
         name: "validate_file",
@@ -720,7 +810,7 @@ export function Workbench() {
     history,
     inspectActive,
     inspection,
-    replaceActive,
+    patchActive,
     recordOperation,
     selectFile,
     undo,
@@ -738,6 +828,39 @@ export function Workbench() {
     } catch (error) {
       setBusy(false);
       setNotice(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const runDocumentPatch = async (patch: DocumentPatch) => {
+    try {
+      setBusy(true);
+      await patchActive(patch, "human");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runDocumentConvert = async (format: string, pages?: number[]) => {
+    try {
+      setBusy(true);
+      await convertActive(format, { pages }, "human");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runDocumentFormat = async (preset: DocumentPreset) => {
+    try {
+      setBusy(true);
+      await formatActive(preset, "human");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1015,6 +1138,25 @@ export function Workbench() {
                   </button>
                 ))}
               </div>
+              {activeFile && (activeFile.kind === "docx" || activeFile.kind === "pdf") ? (
+                <DocumentLab
+                  kind={activeFile.kind}
+                  busy={busy}
+                  findText={findText}
+                  replacementText={replacementText}
+                  documentText={documentText}
+                  pageText={pageText}
+                  pageOrder={pageOrder}
+                  onFindText={setFindText}
+                  onReplacementText={setReplacementText}
+                  onDocumentText={setDocumentText}
+                  onPageText={setPageText}
+                  onPageOrder={setPageOrder}
+                  onPatch={runDocumentPatch}
+                  onConvert={runDocumentConvert}
+                  onFormat={runDocumentFormat}
+                />
+              ) : null}
               <div className="inspection-facts">
                 {inspection.facts.map((fact) => (
                   <div key={fact.label}>
@@ -1111,6 +1253,117 @@ export function Workbench() {
         </div>
       ) : null}
     </main>
+  );
+}
+
+function DocumentLab({
+  kind,
+  busy,
+  findText,
+  replacementText,
+  documentText,
+  pageText,
+  pageOrder,
+  onFindText,
+  onReplacementText,
+  onDocumentText,
+  onPageText,
+  onPageOrder,
+  onPatch,
+  onConvert,
+  onFormat,
+}: {
+  kind: "docx" | "pdf";
+  busy: boolean;
+  findText: string;
+  replacementText: string;
+  documentText: string;
+  pageText: string;
+  pageOrder: string;
+  onFindText: (value: string) => void;
+  onReplacementText: (value: string) => void;
+  onDocumentText: (value: string) => void;
+  onPageText: (value: string) => void;
+  onPageOrder: (value: string) => void;
+  onPatch: (patch: DocumentPatch) => void;
+  onConvert: (format: string, pages?: number[]) => void;
+  onFormat: (preset: DocumentPreset) => void;
+}) {
+  const pages = parseNumberList(pageText);
+  const order = parseNumberList(pageOrder);
+  const pagesInvalid = Boolean(pageText.trim()) && !validPageList(pages);
+  const orderInvalid = Boolean(pageOrder.trim()) && !validPageList(order);
+  return (
+    <details className="document-lab">
+      <summary>
+        <span><WandSparkles size={15} /> Document lab</span>
+        <small>Reveal advanced {kind.toUpperCase()} controls</small>
+      </summary>
+      {kind === "docx" ? (
+        <div className="document-lab-body">
+          <section>
+            <strong>Format preset</strong>
+            <p>Rebuild a semantic copy as the next local version.</p>
+            <div className="lab-button-row">
+              {(["research", "academic", "business"] as const).map((preset) => (
+                <button key={preset} type="button" disabled={busy} onClick={() => onFormat(preset)}>{preset}</button>
+              ))}
+            </div>
+          </section>
+          <section>
+            <strong>Replace or redact</strong>
+            <label>Find text<input value={findText} onChange={(event) => onFindText(event.target.value)} /></label>
+            <label>Replacement<input value={replacementText} onChange={(event) => onReplacementText(event.target.value)} /></label>
+            <div className="lab-button-row">
+              <button type="button" disabled={busy || !findText} onClick={() => onPatch({ action: "replace", find: findText, replacement: replacementText })}>Replace</button>
+              <button type="button" disabled={busy || !findText} onClick={() => onPatch({ action: "redact", find: findText })}>Redact</button>
+            </div>
+          </section>
+          <section>
+            <strong>Add paragraphs</strong>
+            <label>Text<textarea rows={3} value={documentText} onChange={(event) => onDocumentText(event.target.value)} /></label>
+            <div className="lab-button-row">
+              <button type="button" disabled={busy || !documentText.trim()} onClick={() => onPatch({ action: "append", text: documentText })}>Append</button>
+              <button type="button" disabled={busy || !documentText.trim()} onClick={() => onPatch({ action: "prepend", text: documentText })}>Prepend</button>
+            </div>
+          </section>
+          <section>
+            <strong>Derived formats</strong>
+            <p>Create a separate file and keep the DOCX version intact.</p>
+            <div className="lab-button-row wrap">
+              {(["pdf", "html", "markdown", "text"] as const).map((format) => (
+                <button key={format} type="button" disabled={busy} onClick={() => onConvert(format)}>{format === "text" ? "TXT" : format.toUpperCase()}</button>
+              ))}
+            </div>
+          </section>
+        </div>
+      ) : (
+        <div className="document-lab-body">
+          <section>
+            <strong>Target pages</strong>
+            <label>Page numbers<input aria-invalid={pagesInvalid} inputMode="numeric" placeholder="1, 3, 5" value={pageText} onChange={(event) => onPageText(event.target.value)} /></label>
+            {pagesInvalid ? <small className="field-error" role="alert">Use positive page numbers separated by commas.</small> : null}
+            <p>Leave empty to apply rotation or watermark to every page.</p>
+            <div className="lab-button-row wrap">
+              <button type="button" disabled={busy || pagesInvalid} onClick={() => onPatch({ action: "rotate_pages", pages, degrees: 90 })}>Rotate 90°</button>
+              <button type="button" disabled={busy || pagesInvalid || !pages?.length} onClick={() => onPatch({ action: "delete_pages", pages })}>Delete</button>
+              <button type="button" disabled={busy || pagesInvalid || !pages?.length} onClick={() => onConvert("pdf", pages)}>Extract</button>
+            </div>
+          </section>
+          <section>
+            <strong>Reorder pages</strong>
+            <label>Complete order<input aria-invalid={orderInvalid} inputMode="numeric" placeholder="3, 1, 2" value={pageOrder} onChange={(event) => onPageOrder(event.target.value)} /></label>
+            {orderInvalid ? <small className="field-error" role="alert">Use positive page numbers separated by commas.</small> : null}
+            <button type="button" disabled={busy || orderInvalid || !order?.length} onClick={() => onPatch({ action: "reorder_pages", order })}>Apply order</button>
+          </section>
+          <section>
+            <strong>Watermark</strong>
+            <label>Watermark text<input placeholder="DRAFT" value={documentText} onChange={(event) => onDocumentText(event.target.value)} /></label>
+            <button type="button" disabled={busy || pagesInvalid || !documentText.trim()} onClick={() => onPatch({ action: "watermark", text: documentText, pages })}>Apply watermark</button>
+          </section>
+        </div>
+      )}
+    </details>
   );
 }
 
@@ -1355,4 +1608,13 @@ function nameForMime(name: string, mime: string) {
               ? "json"
               : undefined;
   return extension ? replaceExtension(name, extension) : name;
+}
+
+function parseNumberList(value: string) {
+  if (!value.trim()) return undefined;
+  return value.split(/[\s,]+/).filter(Boolean).map((part) => Number(part));
+}
+
+function validPageList(value?: number[]) {
+  return value !== undefined && value.length > 0 && value.every((page) => Number.isInteger(page) && page > 0);
 }

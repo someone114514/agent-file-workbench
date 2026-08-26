@@ -10,8 +10,8 @@ Most online utilities are isolated upload forms. This workbench keeps a small wo
 
 | File kind | Local capabilities | Generic WebMCP path |
 | --- | --- | --- |
-| DOCX | Structure/compatibility scan, bounded extraction, literal patching, three formatting presets, approximate Latin-script PDF output | inspect → extract/patch/format/convert → validate |
-| PDF | Page/security inspection, first-page rotation in the visible UI | inspect → validate |
+| DOCX | Structured model extraction, cross-run replacement, redaction, append/prepend, metadata, three formatting presets, semantic merge, PDF/HTML/Markdown/TXT output | inspect → extract/patch/format/convert → validate |
+| PDF | Page/security/form inspection, rotate/delete/reorder/watermark/metadata, page extraction and PDF merge | inspect → extract/patch/convert → validate |
 | CSV / JSON / JSONL / XLSX | Schema/sample inspection, bounded extraction, real CSV/JSON derived outputs | inspect → extract/convert → validate |
 | PNG / JPEG / WebP | Browser decode, dimensions, resize, WebP derived output | inspect → convert → validate |
 | Markdown / HTML / JSON / LaTeX / text | Structure inspection, JSON formatting, Markdown/HTML derived outputs | inspect → extract/convert → validate |
@@ -61,7 +61,7 @@ Automated tests cover file routing, IndexedDB persistence, the stable WebMCP reg
 
 ## Intentional limits
 
-DOCX support targets a common semantic subset rather than pixel-identical round-tripping. DOCX-to-PDF output is text-oriented, approximately paginated, and currently limited to Latin scripts. PPTX and media are read-only. Table extraction is bounded and has no external access. Parquet is not accepted in this build. These limits are shown in the tool descriptions so agents do not overclaim capability.
+DOCX formatting and merging target a common semantic subset rather than pixel-identical round-tripping. DOCX-to-PDF output is text-oriented, approximately paginated, and currently limited to Latin scripts. PDF extraction is structural and does not perform OCR; watermark text is Latin-script only. PPTX and media are read-only. Table extraction is bounded and has no external access. Parquet is not accepted in this build. These limits are shown in the tool descriptions so agents do not overclaim capability.
 
 ## License
 

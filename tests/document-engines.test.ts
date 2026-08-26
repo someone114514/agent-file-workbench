@@ -1,0 +1,92 @@
+import { describe, expect, it } from 'vitest';
+import {
+  convertDocx,
+  convertTextToDocx,
+  extractDocxModel,
+  extractPdfModel,
+  extractPdfPages,
+  mergeDocx,
+  mergePdfs,
+  patchDocx,
+  patchPdf,
+} from '../lib/document-engines';
+
+async function sampleDocx() {
+  const { Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun } = await import('docx');
+  return Packer.toBlob(new Document({
+    sections: [{
+      children: [
+        new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun('Quarterly report')] }),
+        new Paragraph({ children: [new TextRun('Hello '), new TextRun({ text: 'World', bold: true })] }),
+        new Table({ rows: [new TableRow({ children: [new TableCell({ children: [new Paragraph('Region')] }), new TableCell({ children: [new Paragraph('Revenue')] })] })] }),
+      ],
+    }],
+  }));
+}
+
+async function samplePdf(pageCount = 3) {
+  const { PDFDocument } = await import('pdf-lib');
+  const document = await PDFDocument.create();
+  for (let index = 0; index < pageCount; index += 1) document.addPage([500 + index, 700 + index]);
+  const bytes = await document.save();
+  return new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'application/pdf' });
+}
+
+describe('DOCX document engine', () => {
+  it('extracts headings, paragraphs, tables, and document facts', async () => {
+    const model = await extractDocxModel(await sampleDocx());
+
+    expect(model.headings).toEqual([{ level: 1, text: 'Quarterly report' }]);
+    expect(model.tables[0].rows).toEqual([['Region', 'Revenue']]);
+    expect(model.paragraphs.some((paragraph) => paragraph.text === 'Hello World')).toBe(true);
+  });
+
+  it('replaces text across DOCX runs and appends paragraphs', async () => {
+    const replaced = await patchDocx(await sampleDocx(), { action: 'replace', find: 'lo Wo', replacement: 'lo Agent Wo' });
+    expect(replaced.changes).toBe(1);
+    const appended = await patchDocx(replaced.blob, { action: 'append', text: 'Recommendation one\nRecommendation two' });
+    const model = await extractDocxModel(appended.blob);
+
+    expect(model.paragraphs.some((paragraph) => paragraph.text === 'Hello Agent World')).toBe(true);
+    expect(model.paragraphs.slice(-2).map((paragraph) => paragraph.text)).toEqual(['Recommendation one', 'Recommendation two']);
+  });
+
+  it('converts DOCX to HTML, Markdown, text, and text back to DOCX', async () => {
+    const source = await sampleDocx();
+    expect(await (await convertDocx(source, 'html')).text()).toContain('<h1>Quarterly report</h1>');
+    expect(await (await convertDocx(source, 'markdown')).text()).toContain('Quarterly report\n================');
+    expect(await (await convertDocx(source, 'text')).text()).toContain('Hello World');
+
+    const rebuilt = await convertTextToDocx(new Blob(['# New title\n\nBody copy'], { type: 'text/markdown' }), 'notes.md');
+    const model = await extractDocxModel(rebuilt);
+    expect(model.headings[0]).toEqual({ level: 1, text: 'New title' });
+  });
+
+  it('merges DOCX sources into a semantic multi-section document', async () => {
+    const merged = await mergeDocx([await sampleDocx(), await sampleDocx()]);
+    const model = await extractDocxModel(merged);
+    expect(model.sections).toBe(2);
+    expect(model.paragraphs.filter((paragraph) => paragraph.text === 'Quarterly report')).toHaveLength(2);
+  });
+});
+
+describe('PDF document engine', () => {
+  it('rotates, deletes, and reorders pages as versionable patches', async () => {
+    const rotated = await patchPdf(await samplePdf(), { action: 'rotate_pages', pages: [2], degrees: 90 });
+    expect((await extractPdfModel(rotated.blob)).pages[1].rotation).toBe(90);
+
+    const deleted = await patchPdf(rotated.blob, { action: 'delete_pages', pages: [1] });
+    expect((await extractPdfModel(deleted.blob)).pages).toHaveLength(2);
+
+    const reordered = await patchPdf(await samplePdf(), { action: 'reorder_pages', order: [3, 1, 2] });
+    expect((await extractPdfModel(reordered.blob)).pages.map((page) => page.width)).toEqual([502, 500, 501]);
+  });
+
+  it('extracts and merges real PDF page artifacts', async () => {
+    const extracted = await extractPdfPages(await samplePdf(), [1, 3]);
+    expect((await extractPdfModel(extracted)).pages).toHaveLength(2);
+
+    const merged = await mergePdfs([await samplePdf(2), await samplePdf(1)]);
+    expect((await extractPdfModel(merged)).pages).toHaveLength(3);
+  });
+});

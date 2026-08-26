@@ -26,6 +26,14 @@ describe('WebMCP tool surface', () => {
     ];
     const initialNames = [...new Set(registerTool.mock.calls.map(([tool]) => tool.name))];
     expect(initialNames).toEqual(expected);
+    const patchTool = registerTool.mock.calls.find(([tool]) => tool.name === 'patch_document')?.[0];
+    expect(patchTool.inputSchema.properties.action.enum).toEqual(expect.arrayContaining([
+      'replace', 'redact', 'append', 'rotate_pages', 'delete_pages', 'reorder_pages', 'watermark',
+    ]));
+    const convertTool = registerTool.mock.calls.find(([tool]) => tool.name === 'convert_file')?.[0];
+    expect(convertTool.inputSchema.properties.format.enum).toEqual(expect.arrayContaining([
+      'pdf', 'docx', 'html', 'markdown', 'text',
+    ]));
 
     await userEvent.click(screen.getByRole('button', { name: /quarterly-sales\.xlsx/i }));
     await waitFor(() => {

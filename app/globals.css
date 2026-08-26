@@ -26,7 +26,9 @@ body {
   font-family: var(--font-geist-sans), Arial, sans-serif;
 }
 button,
-input {
+input,
+textarea,
+select {
   font: inherit;
 }
 button {
@@ -630,6 +632,122 @@ button:focus-visible {
   color: var(--muted-ink);
   font-size: 8px;
 }
+.document-lab {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: white;
+  overflow: hidden;
+}
+.document-lab summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  cursor: pointer;
+  list-style: none;
+}
+.document-lab summary::-webkit-details-marker {
+  display: none;
+}
+.document-lab summary > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 10px;
+  font-weight: 750;
+}
+.document-lab summary small {
+  color: var(--muted-ink);
+  font-size: 8px;
+  text-align: right;
+}
+.document-lab[open] summary {
+  border-bottom: 1px solid var(--line);
+  background: #f8faff;
+}
+.document-lab-body {
+  display: grid;
+}
+.document-lab-body section {
+  display: grid;
+  gap: 7px;
+  padding: 11px;
+  border-bottom: 1px solid var(--line);
+}
+.document-lab-body section:last-child {
+  border-bottom: 0;
+}
+.document-lab-body strong {
+  font-size: 10px;
+}
+.document-lab-body p {
+  margin: 0;
+  color: var(--muted-ink);
+  font-size: 8px;
+  line-height: 1.45;
+}
+.document-lab-body label {
+  display: grid;
+  gap: 4px;
+  color: #4d596c;
+  font-size: 8px;
+  font-weight: 650;
+}
+.document-lab-body input,
+.document-lab-body textarea {
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 9px;
+  border: 1px solid var(--line-strong);
+  background: white;
+  color: var(--ink);
+  border-radius: 6px;
+  font-size: 11px;
+  resize: vertical;
+}
+.document-lab-body input:focus,
+.document-lab-body textarea:focus {
+  border-color: var(--blue);
+  outline: 3px solid rgba(40, 90, 223, 0.16);
+}
+.document-lab-body input[aria-invalid="true"] {
+  border-color: #b94848;
+}
+.document-lab-body .field-error {
+  color: #9f3030;
+  font-size: 8px;
+  line-height: 1.4;
+}
+.lab-button-row {
+  display: flex;
+  gap: 6px;
+}
+.lab-button-row.wrap {
+  flex-wrap: wrap;
+}
+.document-lab-body button {
+  min-height: 36px;
+  padding: 0 9px;
+  border: 1px solid #ccd5e3;
+  background: #f8faff;
+  color: #244cae;
+  border-radius: 6px;
+  font-size: 8px;
+  font-weight: 750;
+  cursor: pointer;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+.document-lab-body button:hover:not(:disabled) {
+  border-color: #9fb1d1;
+  background: #edf2ff;
+}
+.document-lab-body button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
 .history-section {
   padding-top: 16px;
 }
@@ -1075,8 +1193,15 @@ button:focus-visible {
     min-height: 44px;
   }
   .section-title button,
-  .agent-card button {
+  .agent-card button,
+  .document-lab-body button,
+  .document-lab-body input,
+  .document-lab-body textarea {
     min-height: 44px;
+  }
+  .document-lab-body input,
+  .document-lab-body textarea {
+    font-size: 16px;
   }
   .workspace-grid {
     min-height: calc(100vh - 130px);

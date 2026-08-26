@@ -1,4 +1,5 @@
 import type { Inspection, WorkspaceFile } from './types';
+import { extractDocxModel, extractPdfModel, patchDocx, patchPdf, type DocxModel, type PdfModel } from './document-engines';
 
 const decodeText = async (blob: Blob) => blob.text();
 
@@ -10,6 +11,8 @@ export type ContentExtraction = {
   text?: string;
   columns?: string[];
   rows?: Array<Record<string, unknown>>;
+  document?: DocxModel;
+  pdf?: PdfModel;
   warnings: string[];
 };
 
@@ -35,14 +38,20 @@ export async function inspectBlob(file: WorkspaceFile, blob?: Blob): Promise<Ins
       const text = (await Promise.all(slidePaths.slice(0, 6).map((path) => zip.file(path)?.async('text')))).join(' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
       return { title: 'Presentation profile', facts: [{ label: 'Slides', value: String(slidePaths.length) }, { label: 'Media assets', value: String(paths.filter((path) => path.startsWith('ppt/media/')).length) }, { label: 'Notes', value: String(paths.filter((path) => path.startsWith('ppt/notesSlides/notesSlide')).length) }], warnings: ['Presentation support is read-only.'], preview: text.slice(0, 700) };
     }
-    const documentXml = await zip.file('word/document.xml')?.async('text') ?? '';
-    const risks = [
-      ['w:altChunk', 'Alternative content block detected.'],
-      ['w:pict', 'Legacy positioned drawing detected.'],
-      ['v:textbox', 'Text box detected.'],
-      ['m:oMath', 'Equation detected.'],
-    ].filter(([needle]) => documentXml.includes(needle)).map(([, warning]) => warning);
-    return { title: 'Document structure', facts: [{ label: 'Paragraphs', value: String((documentXml.match(/<w:p[ >]/g) ?? []).length) }, { label: 'Tables', value: String((documentXml.match(/<w:tbl[ >]/g) ?? []).length) }, { label: 'Images', value: String(paths.filter((path) => path.startsWith('word/media/')).length) }, { label: 'Compatibility', value: risks.length ? 'Review' : 'High' }], warnings: risks, preview: documentXml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 700) };
+    const model = await extractDocxModel(blob, 500);
+    return {
+      title: 'Document structure',
+      facts: [
+        { label: 'Paragraphs', value: String(model.paragraphs.length) },
+        { label: 'Headings', value: String(model.headings.length) },
+        { label: 'Tables', value: String(model.tables.length) },
+        { label: 'Images', value: String(model.images) },
+        { label: 'Notes', value: `${model.comments} comments · ${model.footnotes} footnotes` },
+        { label: 'Compatibility', value: model.warnings.length ? 'Review' : 'High' },
+      ],
+      warnings: model.warnings,
+      preview: model.paragraphs.map((paragraph) => paragraph.text).join('\n').slice(0, 700),
+    };
   }
 
   if (file.kind === 'table') {
@@ -66,10 +75,9 @@ export async function inspectBlob(file: WorkspaceFile, blob?: Blob): Promise<Ins
   if (file.kind === 'pdf') {
     const bytes = await blob.arrayBuffer();
     const raw = new TextDecoder('latin1').decode(bytes);
-    const { PDFDocument } = await import('pdf-lib');
-    const document = await PDFDocument.load(bytes, { ignoreEncryption: true });
-    const pages = document.getPageCount();
-    return { title: 'PDF structure', facts: [{ label: 'Pages', value: String(pages) }, { label: 'Bytes', value: blob.size.toLocaleString() }, { label: 'Encrypted', value: raw.includes('/Encrypt') ? 'Yes' : 'No' }], warnings: raw.includes('/Encrypt') ? ['Encrypted PDFs cannot be reorganized.'] : [], preview: 'PDF bytes parsed locally. Page organization and export are available.' };
+    const model = await extractPdfModel(blob);
+    const sizes = [...new Set(model.pages.map((page) => `${page.width}×${page.height}`))];
+    return { title: 'PDF structure', facts: [{ label: 'Pages', value: String(model.pages.length) }, { label: 'Page sizes', value: sizes.slice(0, 3).join(', ') }, { label: 'Form fields', value: model.hasForm ? 'Present' : 'None' }, { label: 'Bytes', value: blob.size.toLocaleString() }, { label: 'Encrypted', value: raw.includes('/Encrypt') ? 'Yes' : 'No' }], warnings: raw.includes('/Encrypt') ? ['Encrypted PDFs cannot be reorganized.'] : [], preview: model.pages.slice(0, 20).map((page) => `Page ${page.page}: ${page.width} × ${page.height}, ${page.rotation}°`).join('\n') };
   }
 
   if (file.kind === 'media') {
@@ -115,13 +123,24 @@ export async function extractContent(file: WorkspaceFile, blob: Blob, limit = 20
   const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
 
   if (file.kind === 'docx') {
-    const mammoth = (await import('mammoth')).default;
-    const { value, messages } = await mammoth.extractRawText({ arrayBuffer: await blob.arrayBuffer() });
+    const document = await extractDocxModel(blob, boundedLimit);
     return {
       kind: file.kind,
-      summary: `Extracted ${value.split(/\r?\n/).filter(Boolean).length} non-empty document lines.`,
-      text: value.slice(0, 20_000),
-      warnings: messages.map((message) => message.message),
+      summary: `Extracted ${document.paragraphs.length} paragraphs, ${document.headings.length} headings, and ${document.tables.length} tables.`,
+      text: document.paragraphs.map((paragraph) => paragraph.text).join('\n').slice(0, 20_000),
+      document,
+      warnings: document.warnings,
+    };
+  }
+
+  if (file.kind === 'pdf') {
+    const pdf = await extractPdfModel(blob);
+    return {
+      kind: file.kind,
+      summary: `Extracted a structural model for ${pdf.pages.length} PDF pages.`,
+      text: pdf.pages.slice(0, boundedLimit).map((page) => `Page ${page.page}: ${page.width} × ${page.height}, rotation ${page.rotation}°`).join('\n'),
+      pdf,
+      warnings: [],
     };
   }
 
@@ -154,7 +173,7 @@ export async function extractContent(file: WorkspaceFile, blob: Blob, limit = 20
 
 export async function formatDocx(blob: Blob, preset: DocumentPreset = 'research') {
   const mammoth = (await import('mammoth')).default;
-  const { value } = await mammoth.extractRawText({ arrayBuffer: await blob.arrayBuffer() });
+  const { value } = await mammoth.extractRawText(await mammothInput(blob));
   const { AlignmentType, convertMillimetersToTwip, Document, Footer, Header, HeadingLevel, Packer, PageNumber, Paragraph, TextRun } = await import('docx');
   const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const styles = {
@@ -193,7 +212,7 @@ export async function formatDocx(blob: Blob, preset: DocumentPreset = 'research'
 
 export async function convertDocxToPdf(blob: Blob) {
   const mammoth = (await import('mammoth')).default;
-  const { value } = await mammoth.extractRawText({ arrayBuffer: await blob.arrayBuffer() });
+  const { value } = await mammoth.extractRawText(await mammothInput(blob));
   if (/[^\u0000-\u024f\u2000-\u206f]/.test(value)) {
     throw new Error('The local PDF exporter currently supports Latin-script documents. Export DOCX for documents that require CJK font embedding.');
   }
@@ -303,19 +322,7 @@ function csvCell(value: unknown) {
 }
 
 export async function replaceDocxText(blob: Blob, find: string, replacement: string) {
-  const JSZip = (await import('jszip')).default;
-  const zip = await JSZip.loadAsync(await blob.arrayBuffer());
-  const entry = zip.file('word/document.xml');
-  if (!entry) throw new Error('This DOCX has no word/document.xml part.');
-  const xml = await entry.async('text');
-  const escapedFind = escapeXml(find);
-  if (!xml.includes(escapedFind)) throw new Error(`The text “${find}” was not found in a single DOCX text run.`);
-  zip.file('word/document.xml', xml.split(escapedFind).join(escapeXml(replacement)));
-  return zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
-}
-
-function escapeXml(value: string) {
-  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  return (await patchDocx(blob, { action: 'replace', find, replacement })).blob;
 }
 
 export async function transformImage(blob: Blob, maxWidth = 1280, quality = 0.82) {
@@ -331,11 +338,7 @@ export async function transformImage(blob: Blob, maxWidth = 1280, quality = 0.82
 }
 
 export async function organizePdf(blob: Blob, degrees = 90) {
-  const { PDFDocument, degrees: pdfDegrees } = await import('pdf-lib');
-  const document = await PDFDocument.load(await blob.arrayBuffer());
-  document.getPage(0)?.setRotation(pdfDegrees(degrees));
-  const bytes = await document.save();
-  return new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'application/pdf' });
+  return (await patchPdf(blob, { action: 'rotate_pages', pages: [1], degrees })).blob;
 }
 
 export function downloadBlob(blob: Blob, name: string) {
@@ -345,4 +348,9 @@ export function downloadBlob(blob: Blob, name: string) {
   anchor.download = name;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function mammothInput(blob: Blob) {
+  const arrayBuffer = await blob.arrayBuffer();
+  return typeof Buffer === 'undefined' ? { arrayBuffer } : { arrayBuffer, buffer: Buffer.from(arrayBuffer) };
 }
