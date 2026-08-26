@@ -20,18 +20,24 @@ export type PdfModel = {
   pages: Array<{ page: number; width: number; height: number; rotation: number }>;
   properties: { title?: string; subject?: string; author?: string; keywords?: string };
   hasForm: boolean;
+  fields: Array<{ name: string; type: string; readOnly: boolean }>;
 };
 
 export type PdfTextModel = {
-  pages: Array<{ page: number; text: string }>;
+  pages: Array<{ page: number; text: string; hasText: boolean }>;
   characters: number;
+  pagesWithoutText: number[];
 };
 
 export type DocumentPatch = {
-  action: 'replace' | 'redact' | 'fill_template' | 'append' | 'prepend' | 'set_properties' | 'rotate_pages' | 'delete_pages' | 'reorder_pages' | 'watermark';
+  action: 'replace' | 'redact' | 'fill_template' | 'set_table_cell' | 'append' | 'prepend' | 'set_properties' | 'rotate_pages' | 'delete_pages' | 'reorder_pages' | 'watermark' | 'fill_form' | 'set_cells';
   find?: string;
   replacement?: string;
   text?: string;
+  scope?: { heading?: string; paragraph?: number };
+  table?: number;
+  row?: number;
+  column?: number;
   pages?: number[];
   order?: number[];
   degrees?: number;
@@ -40,6 +46,10 @@ export type DocumentPatch = {
   subject?: string;
   keywords?: string;
   values?: Record<string, string>;
+  formValues?: Record<string, string | boolean | string[]>;
+  flatten?: boolean;
+  sheet?: string;
+  cells?: Array<{ address: string; value?: string | number | boolean | null; formula?: string }>;
 };
 
 export async function extractDocxModel(blob: Blob, limit = 100): Promise<DocxModel> {
@@ -89,6 +99,11 @@ export async function extractDocxModel(blob: Blob, limit = 100): Promise<DocxMod
 export async function extractPdfModel(blob: Blob): Promise<PdfModel> {
   const { PDFDocument } = await import('pdf-lib');
   const document = await PDFDocument.load(await blob.arrayBuffer(), { ignoreEncryption: true });
+  const fields = document.getForm().getFields().map((field) => ({
+    name: field.getName(),
+    type: field.constructor.name.replace(/^PDF/, ''),
+    readOnly: field.isReadOnly(),
+  }));
   return {
     pages: document.getPages().map((page, index) => ({
       page: index + 1,
@@ -102,7 +117,8 @@ export async function extractPdfModel(blob: Blob): Promise<PdfModel> {
       author: document.getAuthor(),
       keywords: document.getKeywords(),
     },
-    hasForm: document.getForm().getFields().length > 0,
+    hasForm: fields.length > 0,
+    fields,
   };
 }
 
@@ -130,13 +146,17 @@ export async function extractPdfText(blob: Blob, limit = 20): Promise<PdfTextMod
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
-      pages.push({ page: pageNumber, text });
+      pages.push({ page: pageNumber, text, hasText: text.length > 0 });
       page.cleanup();
     }
   } finally {
     await loadingTask.destroy();
   }
-  return { pages, characters: pages.reduce((sum, page) => sum + page.text.length, 0) };
+  return {
+    pages,
+    characters: pages.reduce((sum, page) => sum + page.text.length, 0),
+    pagesWithoutText: pages.filter((page) => !page.hasText).map((page) => page.page),
+  };
 }
 
 export async function patchDocx(blob: Blob, patch: DocumentPatch) {
@@ -153,7 +173,7 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
     if (patch.action === 'replace' || patch.action === 'redact') {
       if (!patch.find) throw new Error('find is required for replace or redact.');
       const replacement = patch.action === 'redact' ? '█'.repeat([...patch.find].length) : (patch.replacement ?? '');
-      for (const paragraph of Array.from(document.getElementsByTagName('w:p'))) {
+      for (const paragraph of scopedParagraphs(document, patch.scope)) {
         changes += replaceAcrossRuns(paragraph, patch.find, replacement);
       }
       if (!changes) throw new Error(`The text “${patch.find}” was not found.`);
@@ -162,13 +182,26 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
       if (!values.length) throw new Error('values is required for fill_template.');
       for (const [key, value] of values) {
         let keyChanges = 0;
-        for (const paragraph of Array.from(document.getElementsByTagName('w:p'))) {
+        for (const paragraph of scopedParagraphs(document, patch.scope)) {
           keyChanges += replaceAcrossRuns(paragraph, `{{${key}}}`, value);
         }
         changes += keyChanges;
         if (!keyChanges) warnings.push(`Template field {{${key}}} was not found.`);
       }
       if (!changes) throw new Error('None of the supplied template fields were found.');
+    } else if (patch.action === 'set_table_cell') {
+      const tableNumber = requiredPositiveInteger(patch.table, 'table');
+      const rowNumber = requiredPositiveInteger(patch.row, 'row');
+      const columnNumber = requiredPositiveInteger(patch.column, 'column');
+      if (patch.text == null) throw new Error('text is required for set_table_cell.');
+      const table = document.getElementsByTagName('w:tbl')[tableNumber - 1];
+      if (!table) throw new Error(`Table ${tableNumber} does not exist.`);
+      const row = table.getElementsByTagName('w:tr')[rowNumber - 1];
+      if (!row) throw new Error(`Row ${rowNumber} does not exist in table ${tableNumber}.`);
+      const cell = row.getElementsByTagName('w:tc')[columnNumber - 1];
+      if (!cell) throw new Error(`Column ${columnNumber} does not exist in table ${tableNumber}, row ${rowNumber}.`);
+      setWordContainerText(document, cell, patch.text);
+      changes = 1;
     } else if (patch.action === 'append' || patch.action === 'prepend') {
       if (!patch.text?.trim()) throw new Error('text is required for append or prepend.');
       const body = document.getElementsByTagName('w:body')[0];
@@ -192,7 +225,7 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
 }
 
 export async function patchPdf(blob: Blob, patch: DocumentPatch) {
-  const { degrees, PDFDocument, rgb, StandardFonts } = await import('pdf-lib');
+  const { degrees, PDFCheckBox, PDFDocument, PDFDropdown, PDFOptionList, PDFRadioGroup, PDFTextField, rgb, StandardFonts } = await import('pdf-lib');
   let document = await PDFDocument.load(await blob.arrayBuffer());
   let changes = 0;
 
@@ -246,6 +279,22 @@ export async function patchPdf(blob: Blob, patch: DocumentPatch) {
     if (patch.title != null) { document.setTitle(patch.title); changes += 1; }
     if (patch.subject != null) { document.setSubject(patch.subject); changes += 1; }
     if (patch.keywords != null) { document.setKeywords(patch.keywords.split(',').map((value) => value.trim()).filter(Boolean)); changes += 1; }
+  } else if (patch.action === 'fill_form') {
+    const entries = Object.entries(patch.formValues ?? {});
+    if (!entries.length) throw new Error('formValues is required for fill_form.');
+    const form = document.getForm();
+    for (const [name, value] of entries) {
+      const field = form.getField(name);
+      if (field instanceof PDFTextField) field.setText(String(value));
+      else if (field instanceof PDFCheckBox) Boolean(value) ? field.check() : field.uncheck();
+      else if (field instanceof PDFDropdown) field.select(String(value));
+      else if (field instanceof PDFOptionList) field.select(Array.isArray(value) ? value.map(String) : String(value));
+      else if (field instanceof PDFRadioGroup) field.select(String(value));
+      else throw new Error(`PDF form field ${name} has unsupported type ${field.constructor.name}.`);
+      changes += 1;
+    }
+    form.updateFieldAppearances(await document.embedFont(StandardFonts.Helvetica));
+    if (patch.flatten) form.flatten();
   } else {
     throw new Error(`PDF does not support patch action ${patch.action}.`);
   }
@@ -436,6 +485,58 @@ function createWordParagraph(document: XMLDocument, text: string) {
   run.appendChild(textNode);
   paragraph.appendChild(run);
   return paragraph;
+}
+
+function scopedParagraphs(document: XMLDocument, scope?: DocumentPatch['scope']) {
+  const paragraphs = Array.from(document.getElementsByTagName('w:p'));
+  if (!scope) return paragraphs;
+  if (scope.paragraph != null) {
+    const number = requiredPositiveInteger(scope.paragraph, 'scope.paragraph');
+    const paragraph = paragraphs[number - 1];
+    if (!paragraph) throw new Error(`Paragraph ${number} does not exist.`);
+    return [paragraph];
+  }
+  if (!scope.heading) return paragraphs;
+  const body = document.getElementsByTagName('w:body')[0];
+  if (!body) throw new Error('This DOCX has no document body.');
+  const children = Array.from(body.children);
+  const headingIndex = children.findIndex((child) => child.tagName === 'w:p' && elementText(child) === scope.heading);
+  if (headingIndex < 0) throw new Error(`Heading “${scope.heading}” was not found.`);
+  const heading = children[headingIndex];
+  const level = headingLevel(heading);
+  const selected: Element[] = [];
+  for (const child of children.slice(headingIndex + 1)) {
+    if (child.tagName === 'w:p' && headingLevel(child) != null && (level == null || headingLevel(child)! <= level)) break;
+    if (child.tagName === 'w:p') selected.push(child);
+    else selected.push(...Array.from(child.getElementsByTagName('w:p')));
+  }
+  return selected;
+}
+
+function headingLevel(paragraph: Element) {
+  const style = paragraph.getElementsByTagName('w:pStyle')[0]?.getAttribute('w:val');
+  const match = style?.match(/^Heading(\d+)$/i);
+  return match ? Number(match[1]) : undefined;
+}
+
+function setWordContainerText(document: XMLDocument, container: Element, text: string) {
+  const textNodes = Array.from(container.getElementsByTagName('w:t'));
+  if (textNodes.length) {
+    textNodes[0].textContent = text;
+    textNodes.slice(1).forEach((node) => { node.textContent = ''; });
+    if (/^\s|\s$/.test(text)) textNodes[0].setAttribute('xml:space', 'preserve');
+    return;
+  }
+  const paragraph = container.getElementsByTagName('w:p')[0] ?? container.appendChild(document.createElementNS(WORD_NS, 'w:p'));
+  const run = paragraph.appendChild(document.createElementNS(WORD_NS, 'w:r'));
+  const textNode = run.appendChild(document.createElementNS(WORD_NS, 'w:t'));
+  textNode.setAttribute('xml:space', 'preserve');
+  textNode.textContent = text;
+}
+
+function requiredPositiveInteger(value: number | undefined, label: string) {
+  if (!Number.isInteger(value) || value! < 1) throw new Error(`${label} must be a positive integer.`);
+  return value!;
 }
 
 function resolvePages(pages: number[] | undefined, pageCount: number) {

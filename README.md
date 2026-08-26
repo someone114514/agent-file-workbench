@@ -1,6 +1,6 @@
 # Agent File Workbench
 
-Agent File Workbench is a local-first, document-first utility surface for people and browser agents. It turns common file operations into explicit, typed WebMCP tools instead of forcing an agent to scrape controls from the page.
+Agent File Workbench is a local-first professional file runtime for browser agents. It exposes DataFrame, spreadsheet, DOCX, PDF, image, text, presentation, and media libraries through eight stable WebMCP tools instead of making an agent install task dependencies, write glue code, or scrape controls.
 
 ## Why it exists
 
@@ -12,7 +12,7 @@ Most online utilities are isolated upload forms. This workbench keeps a small wo
 | --- | --- | --- |
 | DOCX | Structured model extraction, cross-run replacement, redaction, append/prepend, metadata, three formatting presets, semantic merge, PDF/HTML/Markdown/TXT output | inspect → extract/patch/format/convert → validate |
 | PDF | Page/security/form inspection, rotate/delete/reorder/watermark/metadata, page extraction and PDF merge | inspect → extract/patch/convert → validate |
-| CSV / JSON / JSONL / XLSX | Schema/sample inspection, bounded extraction, real CSV/JSON derived outputs | inspect → extract/convert → validate |
+| CSV / JSON / JSONL / XLSX / Parquet | DuckDB-Wasm sample/profile/query, XLSX worksheet selection, cross-file join/union, cell/formula write-back, CSV/JSON/JSONL/XLSX/Parquet output | inspect → discover capability → extract/patch/convert → validate |
 | PNG / JPEG / WebP | Browser decode, dimensions, resize, WebP derived output | inspect → convert → validate |
 | Markdown / HTML / JSON / LaTeX / text | Structure inspection, JSON formatting, Markdown/HTML derived outputs | inspect → extract/convert → validate |
 | PPTX | Read-only slide, notes, text, and media inventory | inspect → extract → validate |
@@ -54,14 +54,14 @@ Automated tests cover file routing, IndexedDB persistence, the stable WebMCP reg
 
 1. Start in **Research Report** and call `workspace_file` with `{"action":"list"}`.
 2. Select `sales` through the same tool and call `extract_content`; observe bounded rows without a fake file version.
-3. Call `convert_file` with `{"format":"json"}` on a real imported table; the workbench creates and selects a derived JSON file.
-4. Select a real DOCX, inspect it, apply a formatting preset, validate it, then undo.
-5. Add files from `public/samples/`, inspect their real bytes, transform the PNG or Markdown, and reload to show local persistence.
-6. Switch to **Operations Pack** for the alternate compact workflow.
+3. Ask for `dataframe_query` or `dataframe_combine`, then run a declarative DuckDB profile, aggregation, join, or union without arbitrary SQL.
+4. Materialize the result as JSON, XLSX, or Parquet; the workbench creates and selects a derived local artifact.
+5. Select a DOCX, fill scoped template fields or update a table cell, then preview and validate its new version.
+6. Select a PDF, inspect its text layer and form fields, fill or flatten a form, merge an appendix, and validate the result.
 
 ## Intentional limits
 
-DOCX formatting and merging target a common semantic subset rather than pixel-identical round-tripping. DOCX-to-PDF output is text-oriented, approximately paginated, and currently limited to Latin scripts. PDF extraction is structural and does not perform OCR; watermark text is Latin-script only. PPTX and media are read-only. Table extraction is bounded and has no external access. Parquet is not accepted in this build. These limits are shown in the tool descriptions so agents do not overclaim capability.
+DOCX formatting and merging target a common semantic subset rather than pixel-identical round-tripping. DOCX-to-PDF output is text-oriented, approximately paginated, and currently limited to Latin scripts. PDF text extraction does not perform OCR; image-only pages are reported explicitly, and watermark text is Latin-script only. PPTX and media are read-only. DataFrame inputs have no external database access, and the tool does not expose arbitrary SQL. DuckDB-Wasm is fetched on demand from its official CDN bundle, while workspace file bytes remain local.
 
 ## License
 

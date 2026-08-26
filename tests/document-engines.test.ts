@@ -47,13 +47,19 @@ describe('DOCX document engine', () => {
   });
 
   it('replaces text across DOCX runs and appends paragraphs', async () => {
-    const replaced = await patchDocx(await sampleDocx(), { action: 'replace', find: 'lo Wo', replacement: 'lo Agent Wo' });
+    const replaced = await patchDocx(await sampleDocx(), { action: 'replace', find: 'lo Wo', replacement: 'lo Agent Wo', scope: { paragraph: 2 } });
     expect(replaced.changes).toBe(1);
     const appended = await patchDocx(replaced.blob, { action: 'append', text: 'Recommendation one\nRecommendation two' });
     const model = await extractDocxModel(appended.blob);
 
     expect(model.paragraphs.some((paragraph) => paragraph.text === 'Hello Agent World')).toBe(true);
     expect(model.paragraphs.slice(-2).map((paragraph) => paragraph.text)).toEqual(['Recommendation one', 'Recommendation two']);
+  });
+
+  it('updates a DOCX table cell by semantic coordinates', async () => {
+    const updated = await patchDocx(await sampleDocx(), { action: 'set_table_cell', table: 1, row: 1, column: 2, text: 'Net sales' });
+    expect(updated.changes).toBe(1);
+    expect((await extractDocxModel(updated.blob)).tables[0].rows).toEqual([['Region', 'Net sales']]);
   });
 
   it('fills template fields and applies configurable semantic formatting', async () => {
@@ -125,5 +131,26 @@ describe('PDF document engine', () => {
     const bytes = await document.save();
     const result = await extractPdfText(new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'application/pdf' }));
     expect(result.pages[0].text).toContain('Agent-ready PDF text');
+    expect(result.pagesWithoutText).toEqual([]);
+  });
+
+  it('lists, fills, and flattens PDF form fields', async () => {
+    const { PDFDocument } = await import('pdf-lib');
+    const document = await PDFDocument.create();
+    const page = document.addPage([500, 700]);
+    const form = document.getForm();
+    const client = form.createTextField('client');
+    client.addToPage(page, { x: 50, y: 600, width: 200, height: 24 });
+    const approved = form.createCheckBox('approved');
+    approved.addToPage(page, { x: 50, y: 550, width: 20, height: 20 });
+    const bytes = await document.save();
+    const source = new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'application/pdf' });
+
+    expect((await extractPdfModel(source)).fields.map((field) => field.name)).toEqual(['client', 'approved']);
+    const filled = await patchPdf(source, { action: 'fill_form', formValues: { client: 'Northstar', approved: true } });
+    expect(filled.changes).toBe(2);
+    expect((await extractPdfModel(filled.blob)).fields).toHaveLength(2);
+    const flattened = await patchPdf(filled.blob, { action: 'fill_form', formValues: { client: 'Approved' }, flatten: true });
+    expect((await extractPdfModel(flattened.blob)).fields).toHaveLength(0);
   });
 });

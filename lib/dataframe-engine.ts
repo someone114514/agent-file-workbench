@@ -13,6 +13,16 @@ export type DataAggregation = {
 };
 
 export type DataQuery = {
+  sheet?: string;
+  joins?: Array<{
+    fileId: string;
+    alias?: string;
+    sheet?: string;
+    type?: 'inner' | 'left' | 'right' | 'full';
+    leftColumn: string;
+    rightColumn: string;
+  }>;
+  unions?: Array<{ fileId: string; sheet?: string }>;
   select?: string[];
   filters?: DataFilter[];
   groupBy?: string[];
@@ -20,6 +30,11 @@ export type DataQuery = {
   sort?: Array<{ column: string; direction?: 'asc' | 'desc' }>;
   offset?: number;
   limit?: number;
+};
+
+export type DataFrameSource = {
+  file: WorkspaceFile;
+  blob: Blob;
 };
 
 export type DataFrameResult = {
@@ -51,6 +66,7 @@ export async function analyzeDataFrame(
   blob: Blob,
   mode: 'sample' | 'profile' | 'query',
   query: DataQuery = {},
+  sources: DataFrameSource[] = [],
 ): Promise<DataFrameResult> {
   const database = await getDatabase();
   const connection = await database.connect();
@@ -58,12 +74,13 @@ export async function analyzeDataFrame(
   const view = `data_${token}`;
   const registeredFiles: string[] = [];
   try {
-    await registerTable(database, connection, file, blob, view, registeredFiles);
-    const total = await scalarNumber(connection, `SELECT count(*) AS value FROM ${quoteIdentifier(view)}`);
+    await registerTable(database, connection, file, blob, view, registeredFiles, query.sheet);
+    const relation = await buildRelation(database, connection, view, query, sources, registeredFiles, token);
+    const total = await scalarNumber(connection, `SELECT count(*) AS value FROM ${relation}`);
 
     if (mode === 'profile') {
-      const profile = await profileTable(connection, view);
-      const sampleQuery = buildDataQuery(view, { ...query, limit: query.limit ?? 20 });
+      const profile = await profileTable(connection, relation);
+      const sampleQuery = buildDataQueryFromSource(relation, { ...query, limit: query.limit ?? 20 });
       const sample = await queryRows(connection, sampleQuery);
       return {
         engine: 'DuckDB-Wasm',
@@ -75,7 +92,7 @@ export async function analyzeDataFrame(
       };
     }
 
-    const sql = buildDataQuery(view, mode === 'sample' ? { ...query, limit: query.limit ?? 20 } : query);
+    const sql = buildDataQueryFromSource(relation, mode === 'sample' ? { ...query, limit: query.limit ?? 20 } : query);
     const result = await queryRows(connection, sql);
     return {
       engine: 'DuckDB-Wasm',
@@ -96,6 +113,7 @@ export async function convertDataFrame(
   blob: Blob,
   format: 'csv' | 'json' | 'jsonl' | 'xlsx' | 'parquet',
   query: DataQuery = {},
+  sources: DataFrameSource[] = [],
 ) {
   const database = await getDatabase();
   const connection = await database.connect();
@@ -104,8 +122,9 @@ export async function convertDataFrame(
   const registeredFiles: string[] = [];
   let outputFile: string | undefined;
   try {
-    await registerTable(database, connection, file, blob, view, registeredFiles);
-    const sql = buildDataQuery(view, query);
+    await registerTable(database, connection, file, blob, view, registeredFiles, query.sheet);
+    const relation = await buildRelation(database, connection, view, query, sources, registeredFiles, token);
+    const sql = buildDataQueryFromSource(relation, query);
     if (format === 'parquet') {
       outputFile = `output_${token}.parquet`;
       await connection.query(`COPY (${sql}) TO ${quoteLiteral(outputFile)} (FORMAT PARQUET, COMPRESSION ZSTD)`);
@@ -143,12 +162,45 @@ export async function convertDataFrame(
   }
 }
 
+export async function patchSpreadsheet(
+  blob: Blob,
+  name: string,
+  patch: { sheet?: string; cells?: Array<{ address: string; value?: string | number | boolean | null; formula?: string }> },
+) {
+  if (!/\.xlsx$/i.test(name)) throw new Error('Cell updates currently require an XLSX workbook.');
+  if (!patch.cells?.length) throw new Error('cells is required for set_cells.');
+  const workbook = await import('exceljs').then(({ default: ExcelJS }) => new ExcelJS.Workbook());
+  await workbook.xlsx.load(await blob.arrayBuffer());
+  const sheet = patch.sheet ? workbook.getWorksheet(patch.sheet) : workbook.worksheets[0];
+  if (!sheet) {
+    const available = workbook.worksheets.map((item) => item.name).join(', ');
+    throw new Error(patch.sheet ? `Worksheet ${patch.sheet} was not found. Available sheets: ${available}.` : 'The workbook has no worksheets.');
+  }
+  for (const update of patch.cells) {
+    const cell = sheet.getCell(update.address);
+    if (update.formula != null) cell.value = { formula: update.formula.replace(/^=/, '') };
+    else cell.value = update.value ?? null;
+  }
+  const bytes = await workbook.xlsx.writeBuffer();
+  return {
+    blob: new Blob([new Uint8Array(bytes).slice().buffer as ArrayBuffer], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }),
+    changes: patch.cells.length,
+    warnings: [] as string[],
+  };
+}
+
 export function buildDataQuery(view: string, query: DataQuery) {
-  const groupBy = query.groupBy?.map(quoteIdentifier) ?? [];
+  return buildDataQueryFromSource(quoteIdentifier(view), query);
+}
+
+function buildDataQueryFromSource(source: string, query: DataQuery) {
+  const groupBy = query.groupBy?.map(quoteColumnReference) ?? [];
   const aggregations = query.aggregations?.map((aggregation) => {
     const source = aggregation.operation === 'count' && !aggregation.column
       ? '*'
-      : quoteIdentifier(requiredColumn(aggregation.column, aggregation.operation));
+      : quoteColumnReference(requiredColumn(aggregation.column, aggregation.operation));
     const expression = {
       count: `count(${source})`,
       sum: `sum(${source})`,
@@ -164,11 +216,11 @@ export function buildDataQuery(view: string, query: DataQuery) {
   const projection = aggregations.length
     ? [...groupBy, ...aggregations].join(', ')
     : query.select?.length
-      ? query.select.map(quoteIdentifier).join(', ')
+      ? query.select.map(quoteColumnReference).join(', ')
       : '*';
   const filters = query.filters?.map(filterSql) ?? [];
-  const order = query.sort?.map((item) => `${quoteIdentifier(item.column)} ${(item.direction ?? 'asc').toUpperCase()}`) ?? [];
-  const parts = [`SELECT ${projection} FROM ${quoteIdentifier(view)}`];
+  const order = query.sort?.map((item) => `${quoteColumnReference(item.column)} ${(item.direction ?? 'asc').toUpperCase()}`) ?? [];
+  const parts = [`SELECT ${projection} FROM ${source}`];
   if (filters.length) parts.push(`WHERE ${filters.join(' AND ')}`);
   if (aggregations.length && groupBy.length) parts.push(`GROUP BY ${groupBy.join(', ')}`);
   if (order.length) parts.push(`ORDER BY ${order.join(', ')}`);
@@ -204,6 +256,7 @@ async function registerTable(
   blob: Blob,
   view: string,
   registeredFiles: string[],
+  sheetName?: string,
 ) {
   const extension = file.name.split('.').pop()?.toLowerCase();
   let inputFile = `input_${view}.${extension ?? 'data'}`;
@@ -211,8 +264,11 @@ async function registerTable(
   if (extension === 'xlsx') {
     const workbook = await import('exceljs').then(({ default: ExcelJS }) => new ExcelJS.Workbook());
     await workbook.xlsx.load(await blob.arrayBuffer());
-    const sheet = workbook.worksheets[0];
-    if (!sheet) throw new Error('The workbook has no worksheets.');
+    const sheet = sheetName ? workbook.getWorksheet(sheetName) : workbook.worksheets[0];
+    if (!sheet) {
+      const available = workbook.worksheets.map((item) => item.name).join(', ');
+      throw new Error(sheetName ? `Worksheet ${sheetName} was not found. Available sheets: ${available}.` : 'The workbook has no worksheets.');
+    }
     const values = sheet.getRows(1, sheet.actualRowCount)?.map((row) => normalizeExcelValues(row.values)) ?? [];
     const columns = values[0]?.map((value, index) => String(value ?? `column_${index + 1}`)) ?? [];
     const rows = values.slice(1).map((row) => Object.fromEntries(columns.map((column, index) => [column, row[index] ?? null])));
@@ -229,14 +285,55 @@ async function registerTable(
   await connection.query(`CREATE VIEW ${quoteIdentifier(view)} AS SELECT * FROM ${source}`);
 }
 
-async function profileTable(connection: DuckConnection, view: string) {
-  const description = await queryRows(connection, `DESCRIBE SELECT * FROM ${quoteIdentifier(view)}`);
+async function buildRelation(
+  database: DuckDatabase,
+  connection: DuckConnection,
+  baseView: string,
+  query: DataQuery,
+  sources: DataFrameSource[],
+  registeredFiles: string[],
+  token: string,
+) {
+  const sourceById = new Map(sources.map((source) => [source.file.id, source]));
+  const unions: string[] = [quoteIdentifier(baseView)];
+  for (const [index, union] of (query.unions ?? []).entries()) {
+    const source = requiredSource(sourceById, union.fileId);
+    const view = `union_${token}_${index}`;
+    await registerTable(database, connection, source.file, source.blob, view, registeredFiles, union.sheet);
+    unions.push(quoteIdentifier(view));
+  }
+  const unionRelation = unions.length === 1
+    ? unions[0]
+    : `(${unions.map((item) => `SELECT * FROM ${item}`).join(' UNION ALL BY NAME ')})`;
+  let relation = `${unionRelation} AS ${quoteIdentifier('base')}`;
+  const aliases = new Set(['base']);
+  for (const [index, join] of (query.joins ?? []).entries()) {
+    const source = requiredSource(sourceById, join.fileId);
+    const view = `join_${token}_${index}`;
+    await registerTable(database, connection, source.file, source.blob, view, registeredFiles, join.sheet);
+    const alias = join.alias?.trim() || `joined_${index + 1}`;
+    if (aliases.has(alias)) throw new Error(`Data source alias ${alias} is duplicated.`);
+    aliases.add(alias);
+    const joinType = { inner: 'INNER', left: 'LEFT', right: 'RIGHT', full: 'FULL OUTER' }[join.type ?? 'left'];
+    relation += ` ${joinType} JOIN ${quoteIdentifier(view)} AS ${quoteIdentifier(alias)} ON ${quoteColumnReference(`base.${join.leftColumn}`)} = ${quoteColumnReference(`${alias}.${join.rightColumn}`)}`;
+  }
+  return relation;
+}
+
+function requiredSource(sources: Map<string, DataFrameSource>, fileId: string) {
+  const source = sources.get(fileId);
+  if (!source) throw new Error(`Dataset ${fileId} is not available in the local workspace.`);
+  return source;
+}
+
+async function profileTable(connection: DuckConnection, relation: string) {
+  const description = await queryRows(connection, `DESCRIBE SELECT * FROM ${relation}`);
   const columns = await Promise.all(description.rows.map(async (item) => {
     const name = String(item.column_name);
     const type = String(item.column_type);
     const identifier = quoteIdentifier(name);
     const numeric = /^(?:TINY|SMALL|BIG|HUGE|U)?INT|DECIMAL|DOUBLE|FLOAT|REAL/.test(type);
-    const stats = await queryRows(connection, `SELECT count(*) - count(${identifier}) AS missing, count(DISTINCT ${identifier}) AS unique_count${numeric ? `, min(${identifier}) AS min_value, max(${identifier}) AS max_value, avg(${identifier}) AS mean_value` : ''} FROM ${quoteIdentifier(view)}`);
+    const stats = await queryRows(connection, `SELECT count(*) - count(${identifier}) AS missing, count(DISTINCT ${identifier}) AS unique_count${numeric ? `, min(${identifier}) AS min_value, max(${identifier}) AS max_value, avg(${identifier}) AS mean_value` : ''} FROM ${relation}`);
     const row = stats.rows[0] ?? {};
     return {
       name,
@@ -262,7 +359,7 @@ async function queryRows(connection: DuckConnection, sql: string) {
 }
 
 function filterSql(filter: DataFilter) {
-  const column = quoteIdentifier(filter.column);
+  const column = quoteColumnReference(filter.column);
   if (filter.operator === 'is_null') return `${column} IS NULL`;
   if (filter.operator === 'not_null') return `${column} IS NOT NULL`;
   if (filter.operator === 'in') {
@@ -279,6 +376,12 @@ function filterSql(filter: DataFilter) {
 function quoteIdentifier(value: string) {
   if (!value) throw new Error('Column names cannot be empty.');
   return `"${value.replaceAll('"', '""')}"`;
+}
+
+function quoteColumnReference(value: string) {
+  const parts = value.split('.');
+  if (parts.some((part) => !part)) throw new Error('Column references cannot contain empty segments.');
+  return parts.map(quoteIdentifier).join('.');
 }
 
 function quoteLiteral(value: unknown): string {

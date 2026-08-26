@@ -51,6 +51,8 @@ import {
 import {
   analyzeDataFrame,
   convertDataFrame,
+  patchSpreadsheet,
+  type DataFrameSource,
   type DataQuery,
 } from "../lib/dataframe-engine";
 import {
@@ -378,6 +380,22 @@ export function Workbench() {
     [activeFile, recordOperation],
   );
 
+  const loadDataSources = useCallback(async (query: DataQuery): Promise<DataFrameSource[]> => {
+    const sourceIds = [...new Set([
+      ...(query.joins ?? []).map((join) => join.fileId),
+      ...(query.unions ?? []).map((union) => union.fileId),
+    ])];
+    const sources: DataFrameSource[] = [];
+    for (const fileId of sourceIds) {
+      const file = files.find((item) => item.id === fileId);
+      if (!file || file.kind !== "table" || file.demo) throw new Error(`File ${fileId} is not an imported dataset.`);
+      const blob = await getFileBlob(file.id, file.version);
+      if (!blob) throw new Error(`Dataset ${file.name} has no local binary.`);
+      sources.push({ file, blob });
+    }
+    return sources;
+  }, [files]);
+
   const analyzeActive = useCallback(
     async (
       mode: "sample" | "profile" | "query",
@@ -392,7 +410,7 @@ export function Workbench() {
       }
       const source = await getFileBlob(activeFile.id, activeFile.version);
       if (!source) throw new Error("The selected dataset version has no local binary.");
-      const result = await analyzeDataFrame(activeFile, source, mode, query);
+      const result = await analyzeDataFrame(activeFile, source, mode, query, await loadDataSources(query));
       setInspection({
         title: mode === "profile" ? "DataFrame profile" : "DataFrame result",
         facts: [
@@ -407,7 +425,7 @@ export function Workbench() {
       await recordOperation("data_analysis", result.summary, actor);
       return result;
     },
-    [activeFile, recordOperation],
+    [activeFile, loadDataSources, recordOperation],
   );
 
   const formatActive = useCallback(
@@ -421,8 +439,13 @@ export function Workbench() {
       const source = await getFileBlob(activeFile.id, activeFile.version);
       if (!source) throw new Error("The selected DOCX version has no local binary.");
       const output = await formatDocx(source, request);
-      await recordOperation("format", `Applied ${preset} semantic document formatting`, actor, output);
-      return { preset, options: typeof request === "string" ? undefined : request, outputBytes: output.size };
+      const updated = await recordOperation("format", `Applied ${preset} semantic document formatting`, actor, output);
+      return {
+        artifact: updated ? { id: updated.id, name: updated.name, version: updated.version, bytes: updated.size } : null,
+        operation: "format_document",
+        preset,
+        next: ["render_preview", "validate_file"],
+      };
     },
     [activeFile, recordOperation],
   );
@@ -460,7 +483,8 @@ export function Workbench() {
       }
       else if (activeFile.kind === "pdf" && format === "pdf") output = await extractPdfPages(source, options.pages);
       else if (activeFile.kind === "table" && ["csv", "json", "jsonl", "xlsx", "parquet"].includes(format)) {
-        output = await convertDataFrame(activeFile, source, format as "csv" | "json" | "jsonl" | "xlsx" | "parquet", options.data);
+        const query = options.data ?? {};
+        output = await convertDataFrame(activeFile, source, format as "csv" | "json" | "jsonl" | "xlsx" | "parquet", query, await loadDataSources(query));
       }
       else if (activeFile.kind === "image" && format === "webp") output = await transformImage(source);
       else if (activeFile.kind === "text" && format === "docx") output = await convertTextToDocx(source, activeFile.name);
@@ -475,9 +499,13 @@ export function Workbench() {
           ? `${activeFile.name.replace(/\.docx$/i, "")}-merged.docx`
         : replaceExtension(activeFile.name, extension);
       const derived = await createDerivedFile(output, name, `Created ${name} from ${activeFile.name}`, actor);
-      return { id: derived.id, name: derived.name, kind: derived.kind, bytes: derived.size };
+      return {
+        artifact: { id: derived.id, name: derived.name, kind: derived.kind, version: derived.version, bytes: derived.size },
+        operation: "convert_file",
+        next: ["inspect_file", "validate_file"],
+      };
     },
-    [activeFile, createDerivedFile, files],
+    [activeFile, createDerivedFile, files, loadDataSources],
   );
 
   const exportActive = useCallback(
@@ -572,8 +600,8 @@ export function Workbench() {
 
   const patchActive = useCallback(
     async (patch: DocumentPatch, actor: OperationRecord["actor"] = "agent") => {
-      if (!activeFile || !["docx", "pdf"].includes(activeFile.kind))
-        throw new Error("Select a DOCX or PDF before patching a document.");
+      if (!activeFile || !["docx", "pdf", "table"].includes(activeFile.kind))
+        throw new Error("Select a DOCX, PDF, or XLSX before patching structured content.");
       if (activeFile.demo) {
         await recordOperation(
           "document_patch",
@@ -586,9 +614,11 @@ export function Workbench() {
       if (!source) throw new Error("The selected document version has no local binary.");
       const result = activeFile.kind === "docx"
         ? await patchDocx(source, patch)
-        : await patchPdf(source, patch);
+        : activeFile.kind === "pdf"
+          ? await patchPdf(source, patch)
+          : await patchSpreadsheet(source, activeFile.name, patch);
       const summary = `${patch.action.replaceAll("_", " ")} updated ${result.changes} item${result.changes === 1 ? "" : "s"}`;
-      await recordOperation(
+      const updated = await recordOperation(
         "document_patch",
         summary,
         actor,
@@ -596,7 +626,13 @@ export function Workbench() {
         undefined,
         result.warnings,
       );
-      return { changes: result.changes, outputBytes: result.blob.size, warnings: result.warnings };
+      return {
+        artifact: updated ? { id: updated.id, name: updated.name, version: updated.version, bytes: updated.size } : null,
+        operation: patch.action,
+        changes: result.changes,
+        warnings: result.warnings,
+        next: ["render_preview", "validate_file"],
+      };
     },
     [activeFile, recordOperation],
   );
@@ -716,7 +752,38 @@ export function Workbench() {
       type: "object",
       description: "Declarative DataFrame pipeline. Omit fields you do not need.",
       properties: {
-        select: { type: "array", items: { type: "string" }, description: "Columns to project." },
+        sheet: { type: "string", description: "Optional XLSX worksheet name for the selected dataset." },
+        joins: {
+          type: "array",
+          description: "Join other imported datasets by file ID. Use base.column and alias.column in select/filter/groupBy when needed.",
+          items: {
+            type: "object",
+            properties: {
+              fileId: { type: "string", description: "Dataset ID returned by workspace_file(list)." },
+              alias: { type: "string", description: "Optional source alias; defaults to joined_1, joined_2, and so on." },
+              sheet: { type: "string", description: "Optional XLSX worksheet name for this source." },
+              type: { type: "string", enum: ["inner", "left", "right", "full"] },
+              leftColumn: { type: "string", description: "Column in the selected base dataset." },
+              rightColumn: { type: "string", description: "Column in the joined dataset." },
+            },
+            required: ["fileId", "leftColumn", "rightColumn"],
+            additionalProperties: false,
+          },
+        },
+        unions: {
+          type: "array",
+          description: "Append rows from compatible imported datasets by column name.",
+          items: {
+            type: "object",
+            properties: {
+              fileId: { type: "string", description: "Dataset ID returned by workspace_file(list)." },
+              sheet: { type: "string", description: "Optional XLSX worksheet name for this source." },
+            },
+            required: ["fileId"],
+            additionalProperties: false,
+          },
+        },
+        select: { type: "array", items: { type: "string" }, description: "Columns to project; qualified aliases are supported for joins." },
         filters: {
           type: "array",
           items: {
@@ -814,14 +881,23 @@ export function Workbench() {
       },
       {
         name: "patch_document",
-        description: "Patch the selected DOCX or PDF as a new version using document-aware libraries. DOCX: replace across runs, fill {{template}} fields, redact, append, prepend, metadata. PDF: rotate, delete, reorder, watermark, metadata.",
+        description: "Patch selected DOCX, PDF, or XLSX content as a new version using format-aware libraries. Discover the relevant capability category first.",
         schema: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["replace", "redact", "fill_template", "append", "prepend", "set_properties", "rotate_pages", "delete_pages", "reorder_pages", "watermark"] },
+            action: { type: "string", enum: ["replace", "redact", "fill_template", "set_table_cell", "append", "prepend", "set_properties", "rotate_pages", "delete_pages", "reorder_pages", "watermark", "fill_form", "set_cells"] },
             find: { type: "string", minLength: 1, description: "Exact text for replace or redact." },
             replacement: { type: "string", description: "Replacement text for replace." },
-            text: { type: "string", description: "Text for append, prepend, or watermark." },
+            text: { type: "string", description: "Text for append, prepend, watermark, or DOCX table cell content." },
+            scope: {
+              type: "object",
+              description: "Optional DOCX replace/fill scope; choose a heading or 1-based paragraph.",
+              properties: { heading: { type: "string" }, paragraph: { type: "integer", minimum: 1 } },
+              additionalProperties: false,
+            },
+            table: { type: "integer", minimum: 1, description: "1-based DOCX table number." },
+            row: { type: "integer", minimum: 1, description: "1-based DOCX table row." },
+            column: { type: "integer", minimum: 1, description: "1-based DOCX table column." },
             pages: { type: "array", items: { type: "integer", minimum: 1 }, description: "Optional 1-based PDF pages; omitted means all pages." },
             order: { type: "array", items: { type: "integer", minimum: 1 }, description: "Complete 1-based page order for reorder_pages." },
             degrees: { type: "integer", enum: [90, 180, 270, -90] },
@@ -830,6 +906,27 @@ export function Workbench() {
             subject: { type: "string" },
             keywords: { type: "string", description: "Comma-separated keywords." },
             values: { type: "object", additionalProperties: { type: "string" }, description: "For fill_template, maps placeholder names to replacement text; e.g. { client: 'Acme' } fills {{client}}." },
+            formValues: {
+              type: "object",
+              description: "For fill_form, maps PDF field names to text, boolean, or string-array values.",
+              additionalProperties: { anyOf: [{ type: "string" }, { type: "boolean" }, { type: "array", items: { type: "string" } }] },
+            },
+            flatten: { type: "boolean", description: "Flatten PDF form fields after filling." },
+            sheet: { type: "string", description: "Optional XLSX worksheet name for set_cells." },
+            cells: {
+              type: "array",
+              description: "XLSX cell updates. Each item sets a value or formula in an A1 address.",
+              items: {
+                type: "object",
+                properties: {
+                  address: { type: "string" },
+                  value: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }] },
+                  formula: { type: "string" },
+                },
+                required: ["address"],
+                additionalProperties: false,
+              },
+            },
           },
           required: ["action"],
           additionalProperties: false,
@@ -839,6 +936,13 @@ export function Workbench() {
           find: args.find == null ? undefined : String(args.find),
           replacement: args.replacement == null ? undefined : String(args.replacement),
           text: args.text == null ? undefined : String(args.text),
+          scope: args.scope && typeof args.scope === "object" && !Array.isArray(args.scope) ? {
+            heading: (args.scope as Record<string, unknown>).heading == null ? undefined : String((args.scope as Record<string, unknown>).heading),
+            paragraph: (args.scope as Record<string, unknown>).paragraph == null ? undefined : Number((args.scope as Record<string, unknown>).paragraph),
+          } : undefined,
+          table: args.table == null ? undefined : Number(args.table),
+          row: args.row == null ? undefined : Number(args.row),
+          column: args.column == null ? undefined : Number(args.column),
           pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
           order: Array.isArray(args.order) ? args.order.map(Number) : undefined,
           degrees: args.degrees == null ? undefined : Number(args.degrees),
@@ -849,6 +953,19 @@ export function Workbench() {
           values: args.values && typeof args.values === "object" && !Array.isArray(args.values)
             ? Object.fromEntries(Object.entries(args.values as Record<string, unknown>).map(([key, value]) => [key, String(value)]))
             : undefined,
+          formValues: args.formValues && typeof args.formValues === "object" && !Array.isArray(args.formValues)
+            ? Object.fromEntries(Object.entries(args.formValues as Record<string, unknown>).map(([key, value]) => [key, Array.isArray(value) ? value.map(String) : typeof value === "boolean" ? value : String(value)]))
+            : undefined,
+          flatten: args.flatten == null ? undefined : Boolean(args.flatten),
+          sheet: args.sheet == null ? undefined : String(args.sheet),
+          cells: Array.isArray(args.cells) ? args.cells.map((item) => {
+            const cell = item as Record<string, unknown>;
+            return {
+              address: String(cell.address),
+              value: cell.value == null ? null : typeof cell.value === "number" || typeof cell.value === "boolean" ? cell.value : String(cell.value),
+              formula: cell.formula == null ? undefined : String(cell.formula),
+            };
+          }) : undefined,
         }),
       },
       {
@@ -1882,6 +1999,25 @@ function parseDataQuery(value: unknown): DataQuery {
   if (typeof value !== "object" || Array.isArray(value)) throw new Error("data must be a DataFrame query object.");
   const source = value as Record<string, unknown>;
   return {
+    sheet: source.sheet == null ? undefined : String(source.sheet),
+    joins: Array.isArray(source.joins) ? source.joins.map((item) => {
+      const join = item as Record<string, unknown>;
+      return {
+        fileId: String(join.fileId),
+        alias: join.alias == null ? undefined : String(join.alias),
+        sheet: join.sheet == null ? undefined : String(join.sheet),
+        type: join.type == null ? undefined : String(join.type) as NonNullable<DataQuery["joins"]>[number]["type"],
+        leftColumn: String(join.leftColumn),
+        rightColumn: String(join.rightColumn),
+      };
+    }) : undefined,
+    unions: Array.isArray(source.unions) ? source.unions.map((item) => {
+      const union = item as Record<string, unknown>;
+      return {
+        fileId: String(union.fileId),
+        sheet: union.sheet == null ? undefined : String(union.sheet),
+      };
+    }) : undefined,
     select: Array.isArray(source.select) ? source.select.map(String) : undefined,
     filters: Array.isArray(source.filters) ? source.filters.map((item) => {
       const filter = item as Record<string, unknown>;
@@ -1938,8 +2074,8 @@ function parseDocumentFormat(source: Record<string, unknown>): DocumentFormatOpt
 function fileCapabilities(kind?: WorkspaceFile["kind"], category?: string) {
   const index = {
     docx: ["document_structure", "document_patch", "document_format", "document_convert", "preview_validation"],
-    pdf: ["pdf_structure", "pdf_pages", "pdf_merge", "pdf_watermark", "preview_validation"],
-    table: ["dataframe_profile", "dataframe_query", "dataframe_export", "preview_validation"],
+    pdf: ["pdf_structure", "pdf_pages", "pdf_merge", "pdf_watermark", "pdf_forms", "preview_validation"],
+    table: ["dataframe_profile", "dataframe_query", "dataframe_combine", "dataframe_export", "spreadsheet_patch", "preview_validation"],
     image: ["image_transform", "preview_validation"],
     text: ["structured_text", "document_convert", "preview_validation"],
     pptx: ["presentation_extract", "preview_validation"],
@@ -1958,19 +2094,26 @@ function fileCapabilities(kind?: WorkspaceFile["kind"], category?: string) {
       call: { mode: "query", data: { select: ["column"], filters: [{ column: "column", operator: "eq", value: "value" }], groupBy: ["column"], aggregations: [{ operation: "count", as: "rows" }], sort: [{ column: "rows", direction: "desc" }], limit: 20 } },
       operations: ["select", "filter", "group by", "count/sum/mean/min/max/median/nunique", "sort", "offset", "limit"],
     },
+    dataframe_combine: {
+      tool: "extract_content / convert_file",
+      operations: ["choose an XLSX sheet", "UNION ALL BY NAME across fileIds", "inner/left/right/full join across fileIds"],
+      note: "Use workspace_file(list) for IDs. The selected dataset is alias base; joined sources use the supplied alias or joined_1. Qualify join projections such as base.customer_id and customers.name.",
+    },
     dataframe_export: {
       tool: "convert_file",
       formats: ["csv", "json", "jsonl", "xlsx", "parquet"],
       note: "Pass the same optional data pipeline to materialize only the computed result.",
     },
     document_structure: { tool: "inspect_file / extract_content", returns: ["paragraphs", "headings", "tables", "headers/footers", "images", "comments", "footnotes", "tracked changes", "compatibility warnings"] },
-    document_patch: { tool: "patch_document", operations: ["replace across runs", "fill {{template}} fields", "redact", "append/prepend", "metadata"] },
+    spreadsheet_patch: { tool: "patch_document", action: "set_cells", operations: ["write scalar values", "write formulas", "target an XLSX worksheet by name"], note: "Cell addresses use A1 notation and create a new workbook version." },
+    document_patch: { tool: "patch_document", operations: ["replace across runs", "scope replace/fill by heading or paragraph", "fill {{template}} fields", "set a DOCX table cell", "redact", "append/prepend", "metadata"] },
     document_format: { tool: "format_document", controls: ["research/academic/business preset", "A4/Letter", "portrait/landscape", "millimeter margins", "font/size", "line and paragraph spacing", "alignment", "header/footer", "page numbers"] },
     document_convert: { tool: "convert_file", formats: ["docx", "pdf", "html", "markdown", "text"] },
-    pdf_structure: { tool: "inspect_file / extract_content", returns: ["pages", "sizes", "rotation", "forms", "metadata", "encryption", "PDF.js text layer by page"] },
+    pdf_structure: { tool: "inspect_file / extract_content", returns: ["pages", "sizes", "rotation", "form field names/types", "metadata", "encryption", "PDF.js text layer by page", "pages without a text layer"] },
     pdf_pages: { tool: "patch_document / convert_file", operations: ["rotate", "delete", "reorder", "extract"] },
     pdf_merge: { tool: "convert_file", note: "Select a PDF and pass additional PDF fileIds in order." },
     pdf_watermark: { tool: "patch_document", action: "watermark" },
+    pdf_forms: { tool: "patch_document", action: "fill_form", operations: ["fill text", "toggle checkbox", "select dropdown/radio/options", "optionally flatten fields"], note: "Call inspect_file first to obtain exact field names and types." },
     preview_validation: { tools: ["render_preview", "validate_file"], note: "Both are read-only; validation separates parse validity from compatibility warnings." },
   };
   const detail = details[category];

@@ -28,7 +28,7 @@ describe('WebMCP tool surface', () => {
     expect(initialNames).toEqual(expected);
     const patchTool = registerTool.mock.calls.find(([tool]) => tool.name === 'patch_document')?.[0];
     expect(patchTool.inputSchema.properties.action.enum).toEqual(expect.arrayContaining([
-      'replace', 'redact', 'append', 'rotate_pages', 'delete_pages', 'reorder_pages', 'watermark',
+      'replace', 'redact', 'set_table_cell', 'append', 'rotate_pages', 'delete_pages', 'reorder_pages', 'watermark', 'fill_form', 'set_cells',
     ]));
     expect(patchTool.inputSchema.properties.action.enum).toContain('fill_template');
     const convertTool = registerTool.mock.calls.find(([tool]) => tool.name === 'convert_file')?.[0];
@@ -38,6 +38,7 @@ describe('WebMCP tool surface', () => {
     expect(convertTool.inputSchema.properties.format.enum).toEqual(expect.arrayContaining(['jsonl', 'xlsx', 'parquet']));
     const extractTool = registerTool.mock.calls.find(([tool]) => tool.name === 'extract_content')?.[0];
     expect(extractTool.inputSchema.properties.mode.enum).toEqual(['semantic', 'sample', 'profile', 'query']);
+    expect(extractTool.inputSchema.properties.data.properties.joins.type).toBe('array');
     const renderTool = registerTool.mock.calls.find(([tool]) => tool.name === 'render_preview')?.[0];
     const workspaceTool = registerTool.mock.calls.find(([tool]) => tool.name === 'workspace_file')?.[0];
     expect(renderTool.annotations.readOnlyHint).toBe(true);

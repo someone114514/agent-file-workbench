@@ -93,7 +93,7 @@ export async function inspectBlob(file: WorkspaceFile, blob?: Blob): Promise<Ins
     const raw = new TextDecoder('latin1').decode(bytes);
     const model = await extractPdfModel(blob);
     const sizes = [...new Set(model.pages.map((page) => `${page.width}×${page.height}`))];
-    return { title: 'PDF structure', facts: [{ label: 'Pages', value: String(model.pages.length) }, { label: 'Page sizes', value: sizes.slice(0, 3).join(', ') }, { label: 'Form fields', value: model.hasForm ? 'Present' : 'None' }, { label: 'Bytes', value: blob.size.toLocaleString() }, { label: 'Encrypted', value: raw.includes('/Encrypt') ? 'Yes' : 'No' }], warnings: raw.includes('/Encrypt') ? ['Encrypted PDFs cannot be reorganized.'] : [], preview: model.pages.slice(0, 20).map((page) => `Page ${page.page}: ${page.width} × ${page.height}, ${page.rotation}°`).join('\n') };
+    return { title: 'PDF structure', facts: [{ label: 'Pages', value: String(model.pages.length) }, { label: 'Page sizes', value: sizes.slice(0, 3).join(', ') }, { label: 'Form fields', value: model.fields.length ? String(model.fields.length) : 'None' }, { label: 'Bytes', value: blob.size.toLocaleString() }, { label: 'Encrypted', value: raw.includes('/Encrypt') ? 'Yes' : 'No' }], warnings: raw.includes('/Encrypt') ? ['Encrypted PDFs cannot be reorganized.'] : [], preview: [model.pages.slice(0, 20).map((page) => `Page ${page.page}: ${page.width} × ${page.height}, ${page.rotation}°`).join('\n'), model.fields.length ? `Fields: ${model.fields.map((field) => `${field.name} (${field.type})`).join(', ')}` : ''].filter(Boolean).join('\n') };
   }
 
   if (file.kind === 'media') {
@@ -151,13 +151,16 @@ export async function extractContent(file: WorkspaceFile, blob: Blob, limit = 20
 
   if (file.kind === 'pdf') {
     const [pdf, pdfText] = await Promise.all([extractPdfModel(blob), extractPdfText(blob, boundedLimit)]);
+    const warnings = pdfText.pagesWithoutText.length
+      ? [`Pages without a detectable text layer: ${pdfText.pagesWithoutText.join(', ')}. They may be scanned or image-only pages.`]
+      : [];
     return {
       kind: file.kind,
       summary: `Extracted structure for ${pdf.pages.length} pages and ${pdfText.characters.toLocaleString()} text characters with PDF.js.`,
       text: pdfText.pages.map((page) => `Page ${page.page}\n${page.text || '[No text layer]'}`).join('\n\n'),
       pdf,
       pdfText,
-      warnings: [],
+      warnings,
     };
   }
 
