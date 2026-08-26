@@ -31,7 +31,7 @@ export type Inspection = {
   preview?: string;
 };
 
-export const FILE_ACCEPT = '.docx,.pdf,.csv,.json,.jsonl,.xlsx,.parquet,.png,.jpg,.jpeg,.webp,.txt,.md,.html,.tex,.pptx,.mp3,.wav,.mp4,.webm';
+export const FILE_ACCEPT = '.docx,.pdf,.csv,.json,.jsonl,.xlsx,.png,.jpg,.jpeg,.webp,.txt,.md,.html,.tex,.pptx,.mp3,.wav,.mp4,.webm';
 
 export function detectFileKind(name: string, mime = ''): FileKind {
   const extension = name.split('.').pop()?.toLowerCase();

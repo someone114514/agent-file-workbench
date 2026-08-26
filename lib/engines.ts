@@ -2,6 +2,17 @@ import type { Inspection, WorkspaceFile } from './types';
 
 const decodeText = async (blob: Blob) => blob.text();
 
+export type DocumentPreset = 'research' | 'academic' | 'business';
+
+export type ContentExtraction = {
+  kind: WorkspaceFile['kind'];
+  summary: string;
+  text?: string;
+  columns?: string[];
+  rows?: Array<Record<string, unknown>>;
+  warnings: string[];
+};
+
 export async function inspectBlob(file: WorkspaceFile, blob?: Blob): Promise<Inspection> {
   if (!blob) return { title: 'Local demo file', facts: [{ label: 'Type', value: file.kind.toUpperCase() }, { label: 'Version', value: `v${file.version}` }], warnings: [], preview: 'Load the bundled demo or add your own file to run a byte-level inspection.' };
 
@@ -100,23 +111,195 @@ export async function transformText(blob: Blob, mode: 'format-json' | 'markdown-
   return new Blob([new TurndownService().turndown(source)], { type: 'text/markdown' });
 }
 
-export async function formatDocx(blob: Blob) {
+export async function extractContent(file: WorkspaceFile, blob: Blob, limit = 20): Promise<ContentExtraction> {
+  const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+
+  if (file.kind === 'docx') {
+    const mammoth = (await import('mammoth')).default;
+    const { value, messages } = await mammoth.extractRawText({ arrayBuffer: await blob.arrayBuffer() });
+    return {
+      kind: file.kind,
+      summary: `Extracted ${value.split(/\r?\n/).filter(Boolean).length} non-empty document lines.`,
+      text: value.slice(0, 20_000),
+      warnings: messages.map((message) => message.message),
+    };
+  }
+
+  if (file.kind === 'pptx') {
+    const JSZip = (await import('jszip')).default;
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+    const slidePaths = Object.keys(zip.files)
+      .filter((path) => /^ppt\/slides\/slide\d+\.xml$/.test(path))
+      .sort((left, right) => left.localeCompare(right, undefined, { numeric: true }));
+    const slides = await Promise.all(slidePaths.slice(0, boundedLimit).map(async (path) => {
+      const xml = await zip.file(path)?.async('text') ?? '';
+      return xml.replace(/<a:br\s*\/>/g, '\n').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    }));
+    return { kind: file.kind, summary: `Extracted text from ${slides.length} slides.`, text: slides.join('\n\n'), warnings: ['Presentation extraction is read-only.'] };
+  }
+
+  if (file.kind === 'table') {
+    const table = await extractTable(blob, file.name, boundedLimit);
+    return { kind: file.kind, summary: `Extracted ${table.rows.length} bounded rows across ${table.columns.length} columns.`, ...table, warnings: [] };
+  }
+
+  if (file.kind === 'text') {
+    const text = await blob.text();
+    return { kind: file.kind, summary: `Extracted ${Math.min(text.length, 20_000).toLocaleString()} characters.`, text: text.slice(0, 20_000), warnings: [] };
+  }
+
+  const inspection = await inspectBlob(file, blob);
+  return { kind: file.kind, summary: inspection.title, text: inspection.preview, warnings: inspection.warnings };
+}
+
+export async function formatDocx(blob: Blob, preset: DocumentPreset = 'research') {
   const mammoth = (await import('mammoth')).default;
   const { value } = await mammoth.extractRawText({ arrayBuffer: await blob.arrayBuffer() });
-  const { AlignmentType, Document, Footer, Header, HeadingLevel, Packer, PageNumber, Paragraph, TextRun } = await import('docx');
+  const { AlignmentType, convertMillimetersToTwip, Document, Footer, Header, HeadingLevel, Packer, PageNumber, Paragraph, TextRun } = await import('docx');
   const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const styles = {
+    research: { label: 'RESEARCH REPORT', accent: '526FB8', font: 'Aptos', margin: 22 },
+    academic: { label: 'ACADEMIC MANUSCRIPT', accent: '333333', font: 'Times New Roman', margin: 25.4 },
+    business: { label: 'BUSINESS BRIEF', accent: '147D64', font: 'Arial', margin: 20 },
+  }[preset];
   const document = new Document({
+    styles: {
+      default: {
+        document: { run: { font: styles.font, size: 22 }, paragraph: { spacing: { line: 276, after: 120 } } },
+      },
+    },
     sections: [{
-      headers: { default: new Header({ children: [new Paragraph({ children: [new TextRun({ text: 'AGENT FILE WORKBENCH · RESEARCH REPORT', color: '526FB8', size: 16, bold: true })] })] }) },
+      properties: {
+        page: {
+          margin: {
+            top: convertMillimetersToTwip(styles.margin),
+            right: convertMillimetersToTwip(styles.margin),
+            bottom: convertMillimetersToTwip(styles.margin),
+            left: convertMillimetersToTwip(styles.margin),
+          },
+        },
+      },
+      headers: { default: new Header({ children: [new Paragraph({ children: [new TextRun({ text: `AGENT FILE WORKBENCH · ${styles.label}`, color: styles.accent, size: 16, bold: true, font: styles.font })] })] }) },
       footers: { default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.RIGHT, children: [new TextRun({ children: ['Page ', PageNumber.CURRENT], color: '687387', size: 16 })] })] }) },
       children: lines.map((line, index) => new Paragraph({
-        text: line,
+        children: [new TextRun({ text: line, font: styles.font })],
         heading: index === 0 ? HeadingLevel.TITLE : /^(executive summary|methodology|recommendations)$/i.test(line) ? HeadingLevel.HEADING_1 : undefined,
         spacing: { after: index === 0 ? 280 : 140 },
       })),
     }],
   });
   return Packer.toBlob(document);
+}
+
+export async function convertDocxToPdf(blob: Blob) {
+  const mammoth = (await import('mammoth')).default;
+  const { value } = await mammoth.extractRawText({ arrayBuffer: await blob.arrayBuffer() });
+  if (/[^\u0000-\u024f\u2000-\u206f]/.test(value)) {
+    throw new Error('The local PDF exporter currently supports Latin-script documents. Export DOCX for documents that require CJK font embedding.');
+  }
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const pageSize: [number, number] = [595.28, 841.89];
+  const margin = 56;
+  const fontSize = 10.5;
+  const lineHeight = 15;
+  const maxWidth = pageSize[0] - margin * 2;
+  const paragraphs = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  let page = pdf.addPage(pageSize);
+  let y = pageSize[1] - margin;
+  for (const paragraph of paragraphs) {
+    const words = paragraph.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\u2014/g, '-').split(/\s+/);
+    let line = '';
+    const lines: string[] = [];
+    for (const word of words) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) line = candidate;
+      else { if (line) lines.push(line); line = word; }
+    }
+    if (line) lines.push(line);
+    for (const outputLine of lines) {
+      if (y < margin) { page = pdf.addPage(pageSize); y = pageSize[1] - margin; }
+      page.drawText(outputLine, { x: margin, y, size: fontSize, font, color: rgb(0.12, 0.15, 0.2) });
+      y -= lineHeight;
+    }
+    y -= 6;
+  }
+  const bytes = await pdf.save();
+  return new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'application/pdf' });
+}
+
+export async function convertTable(blob: Blob, name: string, format: 'csv' | 'json') {
+  const table = await extractTable(blob, name, 10_000);
+  if (format === 'json') return new Blob([JSON.stringify(table.rows, null, 2)], { type: 'application/json' });
+  const lines = [
+    table.columns.map(csvCell).join(','),
+    ...table.rows.map((row) => table.columns.map((column) => csvCell(row[column])).join(',')),
+  ];
+  return new Blob([lines.join('\n')], { type: 'text/csv' });
+}
+
+async function extractTable(blob: Blob, name: string, limit: number) {
+  const extension = name.split('.').pop()?.toLowerCase();
+  if (extension === 'parquet') throw new Error('Parquet parsing is not available in this build. Convert it to CSV or XLSX before adding it.');
+  if (extension === 'xlsx') {
+    const workbook = await import('exceljs').then(({ default: ExcelJS }) => new ExcelJS.Workbook());
+    await workbook.xlsx.load(await blob.arrayBuffer());
+    const sheet = workbook.worksheets[0];
+    if (!sheet) return { columns: [], rows: [] };
+    const values = sheet.getRows(1, Math.min(sheet.actualRowCount, limit + 1))?.map((row) => normalizeExcelValues(row.values)) ?? [];
+    const columns = values[0]?.map((value, index) => String(value ?? `column_${index + 1}`)) ?? [];
+    const rows = values.slice(1).map((row) => Object.fromEntries(columns.map((column, index) => [column, row[index] ?? null])));
+    return { columns, rows };
+  }
+  const text = await blob.text();
+  if (extension === 'json') {
+    const parsed: unknown = JSON.parse(text);
+    const values = Array.isArray(parsed) ? parsed : [parsed];
+    return recordsFromValues(values.slice(0, limit));
+  }
+  if (extension === 'jsonl') {
+    const values = text.split(/\r?\n/).filter(Boolean).slice(0, limit).map((line) => JSON.parse(line));
+    return recordsFromValues(values);
+  }
+  const rows = parseCsv(text).slice(0, limit + 1);
+  const columns = rows[0] ?? [];
+  return { columns, rows: rows.slice(1).map((row) => Object.fromEntries(columns.map((column, index) => [column, row[index] ?? '']))) };
+}
+
+function recordsFromValues(values: unknown[]) {
+  const records = values.map((value) => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : { value });
+  const columns = [...new Set(records.flatMap((record) => Object.keys(record)))];
+  return { columns, rows: records };
+}
+
+function normalizeExcelValues(values: unknown) {
+  const array = Array.isArray(values) ? values.slice(1) : Object.values(values as Record<string, unknown>);
+  return array.map((value) => value && typeof value === 'object' && 'result' in value ? (value as { result: unknown }).result : value);
+}
+
+function parseCsv(source: string) {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index];
+    if (character === '"' && quoted && source[index + 1] === '"') { cell += '"'; index += 1; }
+    else if (character === '"') quoted = !quoted;
+    else if (character === ',' && !quoted) { row.push(cell); cell = ''; }
+    else if ((character === '\n' || character === '\r') && !quoted) {
+      if (character === '\r' && source[index + 1] === '\n') index += 1;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else cell += character;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((values) => values.some((value) => value.length));
+}
+
+function csvCell(value: unknown) {
+  const text = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
 export async function replaceDocxText(blob: Blob, find: string, replacement: string) {

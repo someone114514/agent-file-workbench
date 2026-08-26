@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent File Workbench"
+  short_description: "Operate local documents through typed WebMCP tools"
+  default_prompt: "Use $agent-file-workbench to inspect and transform files in my local workbench."

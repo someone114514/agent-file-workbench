@@ -37,13 +37,17 @@ import {
   operationsHistory,
 } from "../lib/demo-data";
 import {
+  convertDocxToPdf,
+  convertTable,
   downloadBlob,
+  extractContent,
   formatDocx,
   inspectBlob,
   organizePdf,
   replaceDocxText,
   transformImage,
   transformText,
+  type DocumentPreset,
 } from "../lib/engines";
 import {
   FILE_ACCEPT,
@@ -218,7 +222,7 @@ export function Workbench() {
     ) => {
       if (!activeFile) return;
       const fromVersion = activeFile.version;
-      const toVersion = ["inspect", "validate", "export"].includes(operation)
+      const toVersion = ["inspect", "extract", "preview", "validate", "export"].includes(operation)
         ? fromVersion
         : fromVersion + 1;
       const next = {
@@ -250,6 +254,51 @@ export function Workbench() {
     [activeFile],
   );
 
+  const createDerivedFile = useCallback(
+    async (blob: Blob, name: string, summary: string, actor: OperationRecord["actor"] = "agent") => {
+      if (!activeFile) throw new Error("No file is selected.");
+      const now = Date.now();
+      const meta: WorkspaceFile = {
+        id: crypto.randomUUID(),
+        name,
+        mime: blob.type || "application/octet-stream",
+        size: blob.size,
+        kind: detectFileKind(name, blob.type),
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const record: OperationRecord = {
+        id: crypto.randomUUID(),
+        fileId: meta.id,
+        actor,
+        operation: "convert",
+        summary,
+        fromVersion: 0,
+        toVersion: 1,
+        timestamp: now,
+      };
+      await saveFile(meta, blob);
+      await saveHistory(record);
+      setFiles((current) => [...current.filter((file) => !file.demo), meta]);
+      setHistory((current) => [record, ...current]);
+      setActiveId(meta.id);
+      setInspection({
+        title: "Derived file ready",
+        facts: [
+          { label: "Type", value: meta.kind.toUpperCase() },
+          { label: "Version", value: "v1" },
+          { label: "Bytes", value: meta.size.toLocaleString() },
+        ],
+        warnings: [],
+        preview: `${summary} Select Inspect to parse the derived file locally.`,
+      });
+      setNotice(summary);
+      return meta;
+    },
+    [activeFile],
+  );
+
   const inspectActive = useCallback(
     async (actor: OperationRecord["actor"] = "human") => {
       if (!activeFile) throw new Error("No file is selected.");
@@ -266,6 +315,71 @@ export function Workbench() {
       return result;
     },
     [activeFile, recordOperation],
+  );
+
+  const extractActive = useCallback(
+    async (limit = 20, actor: OperationRecord["actor"] = "human") => {
+      if (!activeFile) throw new Error("No file is selected.");
+      const blob = activeFile.demo ? undefined : await getFileBlob(activeFile.id, activeFile.version);
+      if (!blob) {
+        const result = demoInspection[activeFile.kind];
+        await recordOperation("extract", `Extracted demo content from ${activeFile.name}`, actor);
+        return { kind: activeFile.kind, summary: result.title, text: result.preview, warnings: result.warnings };
+      }
+      const result = await extractContent(activeFile, blob, limit);
+      setInspection({
+        title: "Content extraction",
+        facts: result.columns
+          ? [
+              { label: "Rows", value: String(result.rows?.length ?? 0) },
+              { label: "Columns", value: String(result.columns.length) },
+            ]
+          : [{ label: "Characters", value: String(result.text?.length ?? 0) }],
+        warnings: result.warnings,
+        preview: result.text ?? JSON.stringify(result.rows?.slice(0, 12) ?? [], null, 2),
+      });
+      await recordOperation("extract", result.summary, actor);
+      return result;
+    },
+    [activeFile, recordOperation],
+  );
+
+  const formatActive = useCallback(
+    async (preset: DocumentPreset = "research", actor: OperationRecord["actor"] = "human") => {
+      if (!activeFile || activeFile.kind !== "docx") throw new Error("Select a DOCX before formatting a document.");
+      if (activeFile.demo) {
+        await recordOperation("format", `Applied the ${preset} document preset`, actor);
+        return { preset, demo: true };
+      }
+      const source = await getFileBlob(activeFile.id, activeFile.version);
+      if (!source) throw new Error("The selected DOCX version has no local binary.");
+      const output = await formatDocx(source, preset);
+      await recordOperation("format", `Applied the ${preset} document preset`, actor, output);
+      return { preset, outputBytes: output.size };
+    },
+    [activeFile, recordOperation],
+  );
+
+  const convertActive = useCallback(
+    async (format: string, actor: OperationRecord["actor"] = "human") => {
+      if (!activeFile) throw new Error("No file is selected.");
+      if (activeFile.demo) throw new Error("Add a local file before creating a converted output.");
+      const source = await getFileBlob(activeFile.id, activeFile.version);
+      if (!source) throw new Error("The selected version has no local binary.");
+      let output: Blob;
+      if (activeFile.kind === "docx" && format === "pdf") output = await convertDocxToPdf(source);
+      else if (activeFile.kind === "table" && (format === "csv" || format === "json")) output = await convertTable(source, activeFile.name, format);
+      else if (activeFile.kind === "image" && format === "webp") output = await transformImage(source);
+      else if (activeFile.kind === "text" && format === "html") output = await transformText(source, "markdown-to-html");
+      else if (activeFile.kind === "text" && format === "markdown") output = await transformText(source, "html-to-markdown");
+      else if (activeFile.kind === "text" && format === "json") output = await transformText(source, "format-json");
+      else throw new Error(`Conversion from ${activeFile.kind.toUpperCase()} to ${format.toUpperCase()} is not supported.`);
+      const extension = format === "markdown" ? "md" : format;
+      const name = replaceExtension(activeFile.name, extension);
+      const derived = await createDerivedFile(output, name, `Created ${name} from ${activeFile.name}`, actor);
+      return { id: derived.id, name: derived.name, kind: derived.kind, bytes: derived.size };
+    },
+    [activeFile, createDerivedFile],
   );
 
   const exportActive = useCallback(
@@ -495,56 +609,33 @@ export function Workbench() {
       properties: {},
       additionalProperties: false,
     };
-    const always: ToolDefinition[] = [
+    return [
       {
-        name: "workspace_list_files",
+        name: "workspace_file",
         description:
-          "List every file in the local workspace with IDs, types, and versions.",
-        readOnly: true,
-        schema: empty,
-        execute: async () =>
-          files.map(({ id, name, kind, size, version }) => ({
-            id,
-            name,
-            kind,
-            size,
-            version,
-          })),
-      },
-      {
-        name: "workspace_select_file",
-        description:
-          "Select one workspace file by stable ID so file-specific tools become available.",
+          "List, select, inspect history, or undo files in the browser-local workspace. Use list before select.",
         schema: {
           type: "object",
           properties: {
-            fileId: {
-              type: "string",
-              description: "Stable ID returned by workspace_list_files.",
-            },
+            action: { type: "string", enum: ["list", "select", "history", "undo"] },
+            fileId: { type: "string", description: "Required only for select; returned by action=list." },
           },
-          required: ["fileId"],
+          required: ["action"],
           additionalProperties: false,
         },
-        execute: async ({ fileId }) => selectFile(String(fileId)),
+        execute: async ({ action, fileId }) => {
+          if (action === "list") return files.map(({ id, name, kind, size, version }) => ({ id, name, kind, size, version }));
+          if (action === "select") {
+            if (!fileId) throw new Error("fileId is required when action is select.");
+            return selectFile(String(fileId));
+          }
+          if (action === "history") return history.filter((item) => item.fileId === activeFile?.id);
+          if (action === "undo") return undo("agent");
+          throw new Error(`Unknown workspace action: ${String(action)}`);
+        },
       },
       {
-        name: "workspace_get_history",
-        description:
-          "Read versioned human and agent operations for the selected local file.",
-        readOnly: true,
-        schema: empty,
-        execute: async () =>
-          history.filter((item) => item.fileId === activeFile?.id),
-      },
-      {
-        name: "workspace_undo",
-        description: "Restore the selected file to its previous local version.",
-        schema: empty,
-        execute: async () => undo("agent"),
-      },
-      {
-        name: "file_inspect",
+        name: "inspect_file",
         description:
           "Inspect the selected file locally and return structural facts, a safe text preview, and compatibility warnings.",
         readOnly: true,
@@ -552,7 +643,61 @@ export function Workbench() {
         execute: async () => inspectActive("agent"),
       },
       {
-        name: "preview_show",
+        name: "extract_content",
+        description: "Extract a bounded semantic subset from the selected document, table, presentation, or text file without creating a new version.",
+        readOnly: true,
+        schema: {
+          type: "object",
+          properties: { limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum table rows or slides; defaults to 20." } },
+          additionalProperties: false,
+        },
+        execute: async ({ limit }) => extractActive(limit == null ? 20 : Number(limit), "agent"),
+      },
+      {
+        name: "patch_document",
+        description: "Replace literal text in a single DOCX text run and save a new local version.",
+        schema: {
+          type: "object",
+          properties: {
+            find: { type: "string", minLength: 1, description: "Exact text to find." },
+            replacement: { type: "string", description: "Replacement text." },
+          },
+          required: ["find", "replacement"],
+          additionalProperties: false,
+        },
+        execute: async ({ find, replacement }) => replaceActive(String(find), String(replacement)),
+      },
+      {
+        name: "format_document",
+        description: "Rebuild the selected DOCX with a research, academic, or business formatting preset as a new version.",
+        schema: {
+          type: "object",
+          properties: { preset: { type: "string", enum: ["research", "academic", "business"] } },
+          required: ["preset"],
+          additionalProperties: false,
+        },
+        execute: async ({ preset }) => formatActive(String(preset) as DocumentPreset, "agent"),
+      },
+      {
+        name: "convert_file",
+        description: "Create a derived local file. Supported paths: DOCX→PDF, table→CSV/JSON, image→WebP, Markdown→HTML, HTML→Markdown, JSON formatting.",
+        schema: {
+          type: "object",
+          properties: { format: { type: "string", enum: ["pdf", "csv", "json", "webp", "html", "markdown"] } },
+          required: ["format"],
+          additionalProperties: false,
+        },
+        execute: async ({ format }) => convertActive(String(format), "agent"),
+      },
+      {
+        name: "validate_file",
+        description: "Validate the selected file's locally parsable structure and return explicit compatibility warnings.",
+        readOnly: true,
+        schema: empty,
+        execute: async () => validateActive("agent"),
+      },
+      {
+        name: "render_preview",
         description:
           "Bring the selected file preview into view and return its current preview model.",
         readOnly: true,
@@ -561,170 +706,34 @@ export function Workbench() {
           document
             .querySelector(".preview-panel")
             ?.scrollIntoView({ behavior: "smooth", block: "start" });
+          await recordOperation("preview", `Rendered the preview for ${activeFile?.name ?? "the selected file"}`, "agent");
           return inspection;
         },
       },
     ];
-    if (!activeFile) return always;
-    const common = {
-      inspect: (name: string, description: string): ToolDefinition => ({
-        name,
-        description,
-        readOnly: true,
-        schema: empty,
-        execute: async () => inspectActive("agent"),
-      }),
-      transform: (name: string, description: string): ToolDefinition => ({
-        name,
-        description,
-        schema: empty,
-        execute: async () => transformActive("agent"),
-      }),
-      validate: (name: string, description: string): ToolDefinition => ({
-        name,
-        description,
-        readOnly: true,
-        schema: empty,
-        execute: async () => validateActive("agent"),
-      }),
-      export: (name: string, description: string): ToolDefinition => ({
-        name,
-        description,
-        schema: empty,
-        execute: async () => exportActive("agent"),
-      }),
-    };
-    const specific: Record<WorkspaceFile["kind"], ToolDefinition[]> = {
-      docx: [
-        common.inspect(
-          "document_extract",
-          "Extract the selected DOCX common semantic subset and compatibility report.",
-        ),
-        common.transform(
-          "document_format",
-          "Apply the research report formatting preset as a new local version.",
-        ),
-        {
-          name: "document_replace",
-          description:
-            "Replace literal text in a single DOCX text run and save a new local version.",
-          schema: {
-            type: "object",
-            properties: {
-              find: {
-                type: "string",
-                minLength: 1,
-                description: "Exact text to find.",
-              },
-              replacement: {
-                type: "string",
-                description: "Replacement text.",
-              },
-            },
-            required: ["find", "replacement"],
-            additionalProperties: false,
-          },
-          execute: async ({ find, replacement }) =>
-            replaceActive(String(find), String(replacement)),
-        },
-        common.validate(
-          "document_validate",
-          "Validate DOCX structure and report unsupported layout features.",
-        ),
-        common.export(
-          "document_export",
-          "Download the selected DOCX version from local storage.",
-        ),
-      ],
-      pdf: [
-        common.inspect(
-          "pdf_extract",
-          "Inspect PDF pages and security locally.",
-        ),
-        common.transform(
-          "pdf_organize",
-          "Rotate the first page and save a new local version.",
-        ),
-        common.validate(
-          "pdf_validate",
-          "Validate PDF structure and blocking security features.",
-        ),
-      ],
-      table: [
-        common.inspect(
-          "data_inspect",
-          "Inspect tabular schema, counts, and a bounded sample.",
-        ),
-        common.transform(
-          "data_query",
-          "Materialize a bounded local data preview with no external connections.",
-        ),
-        common.export("data_convert", "Export the selected source dataset."),
-      ],
-      image: [
-        common.inspect(
-          "image_inspect",
-          "Read image dimensions and browser decode compatibility.",
-        ),
-        common.transform(
-          "image_transform",
-          "Resize to at most 1280px and encode WebP locally.",
-        ),
-        common.export("image_export", "Download the current image version."),
-      ],
-      text: [
-        common.inspect(
-          "text_inspect",
-          "Inspect text structure and a bounded preview.",
-        ),
-        common.transform(
-          "text_transform",
-          "Format JSON or convert Markdown and HTML locally.",
-        ),
-        common.export("text_export", "Download the current text version."),
-      ],
-      pptx: [
-        common.inspect(
-          "presentation_extract",
-          "Read slide, note, media, and text structure without changing the PPTX.",
-        ),
-        common.validate(
-          "presentation_validate",
-          "Report presentation compatibility warnings; read-only.",
-        ),
-      ],
-      media: [
-        common.inspect(
-          "media_probe",
-          "Read native browser duration, resolution, and MIME metadata without uploading.",
-        ),
-        common.export(
-          "media_export",
-          "Download the unchanged local media source.",
-        ),
-      ],
-    };
-    return [...always, ...specific[activeFile.kind]];
   }, [
     activeFile,
-    exportActive,
+    convertActive,
+    extractActive,
     files,
+    formatActive,
     history,
     inspectActive,
     inspection,
     replaceActive,
+    recordOperation,
     selectFile,
-    transformActive,
     undo,
     validateActive,
   ]);
 
   const runQuickAction = async (label: string) => {
     try {
-      if (["Inspect", "Query", "Extract", "Probe"].includes(label))
-        await inspectActive();
+      if (["Query", "Extract"].includes(label)) await extractActive();
+      else if (["Inspect", "Probe"].includes(label)) await inspectActive();
       else if (label === "Validate") await validateActive();
       else if (label === "Export") await exportActive();
+      else if (label === "Format") await formatActive();
       else await transformActive();
     } catch (error) {
       setBusy(false);
@@ -1076,11 +1085,11 @@ export function Workbench() {
                 <span>
                   <Bot size={16} />
                 </span>
-                <strong>{tools.length} tools available</strong>
+                <strong>{tools.length} core tools available</strong>
               </div>
               <p>
-                The selected file controls which agent tools are registered.
-                Every operation uses the same local engine as these buttons.
+                One stable WebMCP surface covers every file type. Unsupported
+                operations fail explicitly instead of adding more schemas.
               </p>
               <button
                 type="button"
@@ -1115,7 +1124,8 @@ function Preview({
   workspace: "research" | "operations";
 }) {
   if (!file || file.kind === "docx")
-    return <DocumentPreview workspace={workspace} />;
+    return file && !file.demo ? <RealFilePreview file={file} inspection={inspection} /> : <DocumentPreview workspace={workspace} />;
+  if (!file.demo) return <RealFilePreview file={file} inspection={inspection} />;
   if (file.kind === "table")
     return (
       <article
@@ -1230,6 +1240,22 @@ function Preview({
           <i key={index} style={{ height: `${20 + ((index * 37) % 70)}%` }} />
         ))}
       </div>
+    </article>
+  );
+}
+
+function RealFilePreview({ file, inspection }: { file: WorkspaceFile; inspection: Inspection }) {
+  return (
+    <article className="artifact-card text-preview" aria-label="Parsed local file preview">
+      <div className="artifact-kicker">{file.kind.toUpperCase()} · LIVE LOCAL RESULT</div>
+      <h1>{inspection.title}</h1>
+      <p>{file.name} · {formatBytes(file.size)} · v{file.version}</p>
+      <div className="inspection-facts">
+        {inspection.facts.map((fact) => (
+          <div key={fact.label}><span>{fact.label}</span><strong>{fact.value}</strong></div>
+        ))}
+      </div>
+      <pre>{inspection.preview ?? "Choose Inspect or Extract to build a local preview."}</pre>
     </article>
   );
 }
