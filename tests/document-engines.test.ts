@@ -4,12 +4,14 @@ import {
   convertTextToDocx,
   extractDocxModel,
   extractPdfModel,
+  extractPdfText,
   extractPdfPages,
   mergeDocx,
   mergePdfs,
   patchDocx,
   patchPdf,
 } from '../lib/document-engines';
+import { formatDocx } from '../lib/engines';
 
 async function sampleDocx() {
   const { Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun } = await import('docx');
@@ -18,6 +20,7 @@ async function sampleDocx() {
       children: [
         new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun('Quarterly report')] }),
         new Paragraph({ children: [new TextRun('Hello '), new TextRun({ text: 'World', bold: true })] }),
+        new Paragraph({ children: [new TextRun('Prepared for {{client}}')] }),
         new Table({ rows: [new TableRow({ children: [new TableCell({ children: [new Paragraph('Region')] }), new TableCell({ children: [new Paragraph('Revenue')] })] })] }),
       ],
     }],
@@ -51,6 +54,27 @@ describe('DOCX document engine', () => {
 
     expect(model.paragraphs.some((paragraph) => paragraph.text === 'Hello Agent World')).toBe(true);
     expect(model.paragraphs.slice(-2).map((paragraph) => paragraph.text)).toEqual(['Recommendation one', 'Recommendation two']);
+  });
+
+  it('fills template fields and applies configurable semantic formatting', async () => {
+    const filled = await patchDocx(await sampleDocx(), { action: 'fill_template', values: { client: 'Northstar' } });
+    expect(filled.changes).toBe(1);
+    expect((await extractDocxModel(filled.blob)).paragraphs.some((paragraph) => paragraph.text === 'Prepared for Northstar')).toBe(true);
+
+    const formatted = await formatDocx(filled.blob, {
+      preset: 'academic',
+      pageSize: 'A4',
+      orientation: 'landscape',
+      margins: { top: 18, right: 20, bottom: 18, left: 20 },
+      bodyFont: 'Times New Roman',
+      bodySize: 11,
+      lineSpacing: 1.5,
+      headerText: 'Study report',
+    });
+    const model = await extractDocxModel(formatted);
+    expect(model.headings[0]).toEqual({ level: 1, text: 'Quarterly report' });
+    expect(model.tables[0].rows).toEqual([['Region', 'Revenue']]);
+    expect(model.headers).toContain('Study report');
   });
 
   it('converts DOCX to HTML, Markdown, text, and text back to DOCX', async () => {
@@ -90,5 +114,16 @@ describe('PDF document engine', () => {
 
     const merged = await mergePdfs([await samplePdf(2), await samplePdf(1)]);
     expect((await extractPdfModel(merged)).pages).toHaveLength(3);
+  });
+
+  it('extracts the real PDF text layer with PDF.js', async () => {
+    const { PDFDocument, StandardFonts } = await import('pdf-lib');
+    const document = await PDFDocument.create();
+    const page = document.addPage([500, 700]);
+    const font = await document.embedFont(StandardFonts.Helvetica);
+    page.drawText('Agent-ready PDF text', { x: 50, y: 650, font, size: 14 });
+    const bytes = await document.save();
+    const result = await extractPdfText(new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'application/pdf' }));
+    expect(result.pages[0].text).toContain('Agent-ready PDF text');
   });
 });

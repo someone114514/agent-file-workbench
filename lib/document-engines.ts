@@ -22,8 +22,13 @@ export type PdfModel = {
   hasForm: boolean;
 };
 
+export type PdfTextModel = {
+  pages: Array<{ page: number; text: string }>;
+  characters: number;
+};
+
 export type DocumentPatch = {
-  action: 'replace' | 'redact' | 'append' | 'prepend' | 'set_properties' | 'rotate_pages' | 'delete_pages' | 'reorder_pages' | 'watermark';
+  action: 'replace' | 'redact' | 'fill_template' | 'append' | 'prepend' | 'set_properties' | 'rotate_pages' | 'delete_pages' | 'reorder_pages' | 'watermark';
   find?: string;
   replacement?: string;
   text?: string;
@@ -34,6 +39,7 @@ export type DocumentPatch = {
   title?: string;
   subject?: string;
   keywords?: string;
+  values?: Record<string, string>;
 };
 
 export async function extractDocxModel(blob: Blob, limit = 100): Promise<DocxModel> {
@@ -100,6 +106,39 @@ export async function extractPdfModel(blob: Blob): Promise<PdfModel> {
   };
 }
 
+export async function extractPdfText(blob: Blob, limit = 20): Promise<PdfTextModel> {
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = typeof Worker === 'undefined' && typeof process !== 'undefined'
+    ? `file:///${process.cwd().replaceAll('\\', '/')}/node_modules/pdfjs-dist/build/pdf.worker.min.mjs`
+    : new URL('../node_modules/pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(await blob.arrayBuffer()),
+    useWorkerFetch: false,
+    isOffscreenCanvasSupported: false,
+    isImageDecoderSupported: false,
+    verbosity: 0,
+  });
+  const document = await loadingTask.promise;
+  const pages: PdfTextModel['pages'] = [];
+  try {
+    for (let pageNumber = 1; pageNumber <= Math.min(document.numPages, Math.max(1, limit)); pageNumber += 1) {
+      const page = await document.getPage(pageNumber);
+      const content = await page.getTextContent();
+      const text = content.items
+        .filter((item): item is import('pdfjs-dist/types/src/display/api').TextItem => 'str' in item)
+        .map((item) => item.str)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      pages.push({ page: pageNumber, text });
+      page.cleanup();
+    }
+  } finally {
+    await loadingTask.destroy();
+  }
+  return { pages, characters: pages.reduce((sum, page) => sum + page.text.length, 0) };
+}
+
 export async function patchDocx(blob: Blob, patch: DocumentPatch) {
   const JSZip = (await import('jszip')).default;
   const zip = await JSZip.loadAsync(await blob.arrayBuffer());
@@ -118,6 +157,18 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
         changes += replaceAcrossRuns(paragraph, patch.find, replacement);
       }
       if (!changes) throw new Error(`The text “${patch.find}” was not found.`);
+    } else if (patch.action === 'fill_template') {
+      const values = Object.entries(patch.values ?? {});
+      if (!values.length) throw new Error('values is required for fill_template.');
+      for (const [key, value] of values) {
+        let keyChanges = 0;
+        for (const paragraph of Array.from(document.getElementsByTagName('w:p'))) {
+          keyChanges += replaceAcrossRuns(paragraph, `{{${key}}}`, value);
+        }
+        changes += keyChanges;
+        if (!keyChanges) warnings.push(`Template field {{${key}}} was not found.`);
+      }
+      if (!changes) throw new Error('None of the supplied template fields were found.');
     } else if (patch.action === 'append' || patch.action === 'prepend') {
       if (!patch.text?.trim()) throw new Error('text is required for append or prepend.');
       const body = document.getElementsByTagName('w:body')[0];

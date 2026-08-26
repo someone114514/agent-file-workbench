@@ -38,7 +38,6 @@ import {
 } from "../lib/demo-data";
 import {
   convertDocxToPdf,
-  convertTable,
   downloadBlob,
   extractContent,
   formatDocx,
@@ -46,8 +45,14 @@ import {
   organizePdf,
   transformImage,
   transformText,
+  type DocumentFormatOptions,
   type DocumentPreset,
 } from "../lib/engines";
+import {
+  analyzeDataFrame,
+  convertDataFrame,
+  type DataQuery,
+} from "../lib/dataframe-engine";
 import {
   convertDocx,
   convertTextToDocx,
@@ -91,7 +96,7 @@ const actionSets = {
   ],
   table: [
     ["Inspect", "Schema & sample", ScanSearch],
-    ["Query", "Preview rows", Table2],
+    ["Query", "Profile · group · aggregate", Table2],
     ["Validate", "Data quality", ShieldCheck],
     ["Export", "Source copy", Download],
   ],
@@ -237,7 +242,7 @@ export function Workbench() {
     ) => {
       if (!activeFile) return;
       const fromVersion = activeFile.version;
-      const toVersion = ["inspect", "extract", "preview", "validate", "export"].includes(operation)
+      const toVersion = ["inspect", "extract", "data_analysis", "preview", "validate", "export"].includes(operation)
         ? fromVersion
         : fromVersion + 1;
       const next = {
@@ -373,24 +378,57 @@ export function Workbench() {
     [activeFile, recordOperation],
   );
 
+  const analyzeActive = useCallback(
+    async (
+      mode: "sample" | "profile" | "query",
+      query: DataQuery = {},
+      actor: OperationRecord["actor"] = "agent",
+    ) => {
+      if (!activeFile || activeFile.kind !== "table") throw new Error("Select a dataset before running DataFrame analysis.");
+      if (activeFile.demo) {
+        const result = demoInspection.table;
+        await recordOperation("data_analysis", `Ran a demo ${mode} analysis`, actor);
+        return { engine: "demo", mode, summary: result.title, preview: result.preview, warnings: result.warnings };
+      }
+      const source = await getFileBlob(activeFile.id, activeFile.version);
+      if (!source) throw new Error("The selected dataset version has no local binary.");
+      const result = await analyzeDataFrame(activeFile, source, mode, query);
+      setInspection({
+        title: mode === "profile" ? "DataFrame profile" : "DataFrame result",
+        facts: [
+          { label: "Engine", value: result.engine },
+          { label: "Source rows", value: result.rowCount.toLocaleString() },
+          { label: "Result rows", value: result.rows.length.toLocaleString() },
+          { label: "Columns", value: result.columns.length.toLocaleString() },
+        ],
+        warnings: [],
+        preview: JSON.stringify(result.profile ?? result.rows.slice(0, 20), null, 2),
+      });
+      await recordOperation("data_analysis", result.summary, actor);
+      return result;
+    },
+    [activeFile, recordOperation],
+  );
+
   const formatActive = useCallback(
-    async (preset: DocumentPreset = "research", actor: OperationRecord["actor"] = "human") => {
+    async (request: DocumentPreset | DocumentFormatOptions = "research", actor: OperationRecord["actor"] = "human") => {
       if (!activeFile || activeFile.kind !== "docx") throw new Error("Select a DOCX before formatting a document.");
+      const preset = typeof request === "string" ? request : request.preset ?? "research";
       if (activeFile.demo) {
         await recordOperation("format", `Applied the ${preset} document preset`, actor);
-        return { preset, demo: true };
+        return { preset, options: typeof request === "string" ? undefined : request, demo: true };
       }
       const source = await getFileBlob(activeFile.id, activeFile.version);
       if (!source) throw new Error("The selected DOCX version has no local binary.");
-      const output = await formatDocx(source, preset);
-      await recordOperation("format", `Applied the ${preset} document preset`, actor, output);
-      return { preset, outputBytes: output.size };
+      const output = await formatDocx(source, request);
+      await recordOperation("format", `Applied ${preset} semantic document formatting`, actor, output);
+      return { preset, options: typeof request === "string" ? undefined : request, outputBytes: output.size };
     },
     [activeFile, recordOperation],
   );
 
   const convertActive = useCallback(
-    async (format: string, options: { pages?: number[]; fileIds?: string[] } = {}, actor: OperationRecord["actor"] = "human") => {
+    async (format: string, options: { pages?: number[]; fileIds?: string[]; data?: DataQuery } = {}, actor: OperationRecord["actor"] = "human") => {
       if (!activeFile) throw new Error("No file is selected.");
       if (activeFile.demo) throw new Error("Add a local file before creating a converted output.");
       const source = await getFileBlob(activeFile.id, activeFile.version);
@@ -421,7 +459,9 @@ export function Workbench() {
         output = await mergePdfs([source, ...additions]);
       }
       else if (activeFile.kind === "pdf" && format === "pdf") output = await extractPdfPages(source, options.pages);
-      else if (activeFile.kind === "table" && (format === "csv" || format === "json")) output = await convertTable(source, activeFile.name, format);
+      else if (activeFile.kind === "table" && ["csv", "json", "jsonl", "xlsx", "parquet"].includes(format)) {
+        output = await convertDataFrame(activeFile, source, format as "csv" | "json" | "jsonl" | "xlsx" | "parquet", options.data);
+      }
       else if (activeFile.kind === "image" && format === "webp") output = await transformImage(source);
       else if (activeFile.kind === "text" && format === "docx") output = await convertTextToDocx(source, activeFile.name);
       else if (activeFile.kind === "text" && format === "html") output = await transformText(source, "markdown-to-html");
@@ -672,21 +712,68 @@ export function Workbench() {
       properties: {},
       additionalProperties: false,
     };
+    const dataQuerySchema = {
+      type: "object",
+      description: "Declarative DataFrame pipeline. Omit fields you do not need.",
+      properties: {
+        select: { type: "array", items: { type: "string" }, description: "Columns to project." },
+        filters: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              column: { type: "string" },
+              operator: { type: "string", enum: ["eq", "neq", "gt", "gte", "lt", "lte", "contains", "starts_with", "ends_with", "in", "is_null", "not_null"] },
+              value: { description: "Scalar value, or an array for the in operator." },
+            },
+            required: ["column", "operator"],
+            additionalProperties: false,
+          },
+        },
+        groupBy: { type: "array", items: { type: "string" }, description: "Grouping columns." },
+        aggregations: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              operation: { type: "string", enum: ["count", "sum", "mean", "min", "max", "median", "nunique"] },
+              column: { type: "string", description: "Omit only for count(*)." },
+              as: { type: "string", description: "Optional output column name." },
+            },
+            required: ["operation"],
+            additionalProperties: false,
+          },
+        },
+        sort: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { column: { type: "string" }, direction: { type: "string", enum: ["asc", "desc"] } },
+            required: ["column"],
+            additionalProperties: false,
+          },
+        },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 0 },
+      },
+      additionalProperties: false,
+    };
     return [
       {
         name: "workspace_file",
         description:
-          "List, select, inspect history, or undo files in the browser-local workspace. Use list before select.",
+          "List, select, inspect history, undo, or progressively discover capabilities for files in the browser-local workspace. Use list before select and capabilities before complex work.",
         schema: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["list", "select", "history", "undo"] },
+            action: { type: "string", enum: ["list", "select", "history", "undo", "capabilities"] },
             fileId: { type: "string", description: "Required only for select; returned by action=list." },
+            category: { type: "string", description: "Optional capability category returned by a previous capabilities call." },
           },
           required: ["action"],
           additionalProperties: false,
         },
-        execute: async ({ action, fileId }) => {
+        execute: async ({ action, fileId, category }) => {
           if (action === "list") return files.map(({ id, name, kind, size, version }) => ({ id, name, kind, size, version }));
           if (action === "select") {
             if (!fileId) throw new Error("fileId is required when action is select.");
@@ -694,6 +781,7 @@ export function Workbench() {
           }
           if (action === "history") return history.filter((item) => item.fileId === activeFile?.id);
           if (action === "undo") return undo("agent");
+          if (action === "capabilities") return fileCapabilities(activeFile?.kind, category == null ? undefined : String(category));
           throw new Error(`Unknown workspace action: ${String(action)}`);
         },
       },
@@ -707,22 +795,30 @@ export function Workbench() {
       },
       {
         name: "extract_content",
-        description: "Extract a bounded semantic subset from the selected document, table, presentation, or text file without creating a new version.",
+        description: "Extract semantic content, or run a local DuckDB DataFrame sample/profile/query on the selected dataset without creating a new version.",
         readOnly: true,
         schema: {
           type: "object",
-          properties: { limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum table rows or slides; defaults to 20." } },
+          properties: {
+            limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum semantic rows, pages, or slides; defaults to 20." },
+            mode: { type: "string", enum: ["semantic", "sample", "profile", "query"], description: "DataFrame modes apply only to table files." },
+            data: dataQuerySchema,
+          },
           additionalProperties: false,
         },
-        execute: async ({ limit }) => extractActive(limit == null ? 20 : Number(limit), "agent"),
+        execute: async ({ limit, mode, data }) => {
+          const requestedMode = mode == null ? "semantic" : String(mode);
+          if (requestedMode === "semantic") return extractActive(limit == null ? 20 : Number(limit), "agent");
+          return analyzeActive(requestedMode as "sample" | "profile" | "query", parseDataQuery(data), "agent");
+        },
       },
       {
         name: "patch_document",
-        description: "Patch the selected DOCX or PDF as a new version. DOCX: replace across runs, redact, append, prepend, metadata. PDF: rotate, delete, reorder, watermark, metadata.",
+        description: "Patch the selected DOCX or PDF as a new version using document-aware libraries. DOCX: replace across runs, fill {{template}} fields, redact, append, prepend, metadata. PDF: rotate, delete, reorder, watermark, metadata.",
         schema: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["replace", "redact", "append", "prepend", "set_properties", "rotate_pages", "delete_pages", "reorder_pages", "watermark"] },
+            action: { type: "string", enum: ["replace", "redact", "fill_template", "append", "prepend", "set_properties", "rotate_pages", "delete_pages", "reorder_pages", "watermark"] },
             find: { type: "string", minLength: 1, description: "Exact text for replace or redact." },
             replacement: { type: "string", description: "Replacement text for replace." },
             text: { type: "string", description: "Text for append, prepend, or watermark." },
@@ -733,6 +829,7 @@ export function Workbench() {
             title: { type: "string" },
             subject: { type: "string" },
             keywords: { type: "string", description: "Comma-separated keywords." },
+            values: { type: "object", additionalProperties: { type: "string" }, description: "For fill_template, maps placeholder names to replacement text; e.g. { client: 'Acme' } fills {{client}}." },
           },
           required: ["action"],
           additionalProperties: false,
@@ -749,35 +846,60 @@ export function Workbench() {
           title: args.title == null ? undefined : String(args.title),
           subject: args.subject == null ? undefined : String(args.subject),
           keywords: args.keywords == null ? undefined : String(args.keywords),
+          values: args.values && typeof args.values === "object" && !Array.isArray(args.values)
+            ? Object.fromEntries(Object.entries(args.values as Record<string, unknown>).map(([key, value]) => [key, String(value)]))
+            : undefined,
         }),
       },
       {
         name: "format_document",
-        description: "Rebuild the selected DOCX with a research, academic, or business formatting preset as a new version.",
-        schema: {
-          type: "object",
-          properties: { preset: { type: "string", enum: ["research", "academic", "business"] } },
-          required: ["preset"],
-          additionalProperties: false,
-        },
-        execute: async ({ preset }) => formatActive(String(preset) as DocumentPreset, "agent"),
-      },
-      {
-        name: "convert_file",
-        description: "Create a derived local file. Supports DOCX→PDF/HTML/Markdown/TXT, semantic DOCX merge, text/HTML/Markdown→DOCX, PDF page extraction/merge, table→CSV/JSON, image→WebP, and text conversions.",
+        description: "Semantically rebuild the selected DOCX as a new version using docx + Mammoth. Choose a preset and optionally control page, margins, typography, spacing, alignment, headers, footers, and page numbers.",
         schema: {
           type: "object",
           properties: {
-            format: { type: "string", enum: ["pdf", "docx", "csv", "json", "webp", "html", "markdown", "text"] },
+            preset: { type: "string", enum: ["research", "academic", "business"] },
+            pageSize: { type: "string", enum: ["A4", "letter"] },
+            orientation: { type: "string", enum: ["portrait", "landscape"] },
+            margins: {
+              type: "object",
+              description: "Margins in millimeters.",
+              properties: {
+                top: { type: "number", minimum: 0 }, right: { type: "number", minimum: 0 },
+                bottom: { type: "number", minimum: 0 }, left: { type: "number", minimum: 0 },
+              },
+              additionalProperties: false,
+            },
+            bodyFont: { type: "string" },
+            bodySize: { type: "number", minimum: 6, maximum: 72, description: "Points." },
+            lineSpacing: { type: "number", minimum: 0.8, maximum: 4 },
+            paragraphAfter: { type: "number", minimum: 0, maximum: 72, description: "Points after paragraphs." },
+            alignment: { type: "string", enum: ["left", "center", "right", "justify"] },
+            headerText: { type: "string" },
+            footerText: { type: "string" },
+            pageNumbers: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+        execute: async (args) => formatActive(parseDocumentFormat(args), "agent"),
+      },
+      {
+        name: "convert_file",
+        description: "Create a derived local file. For datasets, applies an optional declarative DataFrame pipeline and exports CSV, JSON, JSONL, XLSX, or Parquet without Python. Also supports document/PDF/image conversions.",
+        schema: {
+          type: "object",
+          properties: {
+            format: { type: "string", enum: ["pdf", "docx", "csv", "json", "jsonl", "xlsx", "parquet", "webp", "html", "markdown", "text"] },
             pages: { type: "array", items: { type: "integer", minimum: 1 }, description: "For PDF→PDF, optional 1-based pages to extract." },
             fileIds: { type: "array", items: { type: "string" }, description: "For PDF→PDF or DOCX→DOCX, file IDs to append in order." },
+            data: dataQuerySchema,
           },
           required: ["format"],
           additionalProperties: false,
         },
-        execute: async ({ format, pages, fileIds }) => convertActive(String(format), {
+        execute: async ({ format, pages, fileIds, data }) => convertActive(String(format), {
           pages: Array.isArray(pages) ? pages.map(Number) : undefined,
           fileIds: Array.isArray(fileIds) ? fileIds.map(String) : undefined,
+          data: parseDataQuery(data),
         }, "agent"),
       },
       {
@@ -813,6 +935,7 @@ export function Workbench() {
     ];
   }, [
     activeFile,
+    analyzeActive,
     convertActive,
     extractActive,
     files,
@@ -828,7 +951,8 @@ export function Workbench() {
 
   const runQuickAction = async (label: string) => {
     try {
-      if (["Query", "Extract"].includes(label)) await extractActive();
+      if (label === "Query" && activeFile?.kind === "table") await analyzeActive("profile", { limit: 20 }, "human");
+      else if (["Query", "Extract"].includes(label)) await extractActive();
       else if (["Inspect", "Probe"].includes(label)) await inspectActive();
       else if (label === "Validate") await validateActive();
       else if (label === "Export") await exportActive();
@@ -1751,6 +1875,107 @@ function DocumentPreview({
 
 function replaceExtension(name: string, extension: string) {
   return `${name.replace(/\.[^.]+$/, "")}.${extension}`;
+}
+
+function parseDataQuery(value: unknown): DataQuery {
+  if (value == null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) throw new Error("data must be a DataFrame query object.");
+  const source = value as Record<string, unknown>;
+  return {
+    select: Array.isArray(source.select) ? source.select.map(String) : undefined,
+    filters: Array.isArray(source.filters) ? source.filters.map((item) => {
+      const filter = item as Record<string, unknown>;
+      return {
+        column: String(filter.column),
+        operator: String(filter.operator) as NonNullable<DataQuery["filters"]>[number]["operator"],
+        value: filter.value,
+      };
+    }) : undefined,
+    groupBy: Array.isArray(source.groupBy) ? source.groupBy.map(String) : undefined,
+    aggregations: Array.isArray(source.aggregations) ? source.aggregations.map((item) => {
+      const aggregation = item as Record<string, unknown>;
+      return {
+        operation: String(aggregation.operation) as NonNullable<DataQuery["aggregations"]>[number]["operation"],
+        column: aggregation.column == null ? undefined : String(aggregation.column),
+        as: aggregation.as == null ? undefined : String(aggregation.as),
+      };
+    }) : undefined,
+    sort: Array.isArray(source.sort) ? source.sort.map((item) => {
+      const sort = item as Record<string, unknown>;
+      return {
+        column: String(sort.column),
+        direction: sort.direction == null ? undefined : String(sort.direction) as "asc" | "desc",
+      };
+    }) : undefined,
+    offset: source.offset == null ? undefined : Number(source.offset),
+    limit: source.limit == null ? undefined : Number(source.limit),
+  };
+}
+
+function parseDocumentFormat(source: Record<string, unknown>): DocumentFormatOptions {
+  const margins = source.margins as Record<string, unknown> | undefined;
+  return {
+    preset: source.preset == null ? undefined : String(source.preset) as DocumentPreset,
+    pageSize: source.pageSize == null ? undefined : String(source.pageSize) as "A4" | "letter",
+    orientation: source.orientation == null ? undefined : String(source.orientation) as "portrait" | "landscape",
+    margins: margins ? {
+      top: margins.top == null ? undefined : Number(margins.top),
+      right: margins.right == null ? undefined : Number(margins.right),
+      bottom: margins.bottom == null ? undefined : Number(margins.bottom),
+      left: margins.left == null ? undefined : Number(margins.left),
+    } : undefined,
+    bodyFont: source.bodyFont == null ? undefined : String(source.bodyFont),
+    bodySize: source.bodySize == null ? undefined : Number(source.bodySize),
+    lineSpacing: source.lineSpacing == null ? undefined : Number(source.lineSpacing),
+    paragraphAfter: source.paragraphAfter == null ? undefined : Number(source.paragraphAfter),
+    alignment: source.alignment == null ? undefined : String(source.alignment) as DocumentFormatOptions["alignment"],
+    headerText: source.headerText == null ? undefined : String(source.headerText),
+    footerText: source.footerText == null ? undefined : String(source.footerText),
+    pageNumbers: source.pageNumbers == null ? undefined : Boolean(source.pageNumbers),
+  };
+}
+
+function fileCapabilities(kind?: WorkspaceFile["kind"], category?: string) {
+  const index = {
+    docx: ["document_structure", "document_patch", "document_format", "document_convert", "preview_validation"],
+    pdf: ["pdf_structure", "pdf_pages", "pdf_merge", "pdf_watermark", "preview_validation"],
+    table: ["dataframe_profile", "dataframe_query", "dataframe_export", "preview_validation"],
+    image: ["image_transform", "preview_validation"],
+    text: ["structured_text", "document_convert", "preview_validation"],
+    pptx: ["presentation_extract", "preview_validation"],
+    media: ["media_probe", "preview_validation"],
+  } as const;
+  if (!kind) return { workflow: "workspace_file(list → select → capabilities)", supportedKinds: Object.keys(index) };
+  if (!category) return { kind, categories: index[kind], next: "Call capabilities again with one category for its compact operation guide." };
+  const details: Record<string, unknown> = {
+    dataframe_profile: {
+      tool: "extract_content",
+      call: { mode: "profile", data: { limit: 20 } },
+      returns: ["inferred DuckDB types", "missing counts", "unique counts", "numeric min/max/mean", "sample rows"],
+    },
+    dataframe_query: {
+      tool: "extract_content",
+      call: { mode: "query", data: { select: ["column"], filters: [{ column: "column", operator: "eq", value: "value" }], groupBy: ["column"], aggregations: [{ operation: "count", as: "rows" }], sort: [{ column: "rows", direction: "desc" }], limit: 20 } },
+      operations: ["select", "filter", "group by", "count/sum/mean/min/max/median/nunique", "sort", "offset", "limit"],
+    },
+    dataframe_export: {
+      tool: "convert_file",
+      formats: ["csv", "json", "jsonl", "xlsx", "parquet"],
+      note: "Pass the same optional data pipeline to materialize only the computed result.",
+    },
+    document_structure: { tool: "inspect_file / extract_content", returns: ["paragraphs", "headings", "tables", "headers/footers", "images", "comments", "footnotes", "tracked changes", "compatibility warnings"] },
+    document_patch: { tool: "patch_document", operations: ["replace across runs", "fill {{template}} fields", "redact", "append/prepend", "metadata"] },
+    document_format: { tool: "format_document", controls: ["research/academic/business preset", "A4/Letter", "portrait/landscape", "millimeter margins", "font/size", "line and paragraph spacing", "alignment", "header/footer", "page numbers"] },
+    document_convert: { tool: "convert_file", formats: ["docx", "pdf", "html", "markdown", "text"] },
+    pdf_structure: { tool: "inspect_file / extract_content", returns: ["pages", "sizes", "rotation", "forms", "metadata", "encryption", "PDF.js text layer by page"] },
+    pdf_pages: { tool: "patch_document / convert_file", operations: ["rotate", "delete", "reorder", "extract"] },
+    pdf_merge: { tool: "convert_file", note: "Select a PDF and pass additional PDF fileIds in order." },
+    pdf_watermark: { tool: "patch_document", action: "watermark" },
+    preview_validation: { tools: ["render_preview", "validate_file"], note: "Both are read-only; validation separates parse validity from compatibility warnings." },
+  };
+  const detail = details[category];
+  if (!detail || !index[kind].includes(category as never)) throw new Error(`${category} is not a capability category for ${kind}.`);
+  return { kind, category, ...detail as object };
 }
 
 function nameForMime(name: string, mime: string) {

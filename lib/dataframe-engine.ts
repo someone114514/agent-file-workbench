@@ -1,0 +1,326 @@
+import type { WorkspaceFile } from './types';
+import duckdbWorkerSource from '@duckdb/duckdb-wasm/dist/duckdb-browser-mvp.worker.js?raw';
+import duckdbWasm from '@duckdb/duckdb-wasm/dist/duckdb-mvp.wasm?url';
+
+export type DataFilter = {
+  column: string;
+  operator: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'contains' | 'starts_with' | 'ends_with' | 'in' | 'is_null' | 'not_null';
+  value?: unknown;
+};
+
+export type DataAggregation = {
+  operation: 'count' | 'sum' | 'mean' | 'min' | 'max' | 'median' | 'nunique';
+  column?: string;
+  as?: string;
+};
+
+export type DataQuery = {
+  select?: string[];
+  filters?: DataFilter[];
+  groupBy?: string[];
+  aggregations?: DataAggregation[];
+  sort?: Array<{ column: string; direction?: 'asc' | 'desc' }>;
+  offset?: number;
+  limit?: number;
+};
+
+export type DataFrameResult = {
+  engine: 'DuckDB-Wasm';
+  summary: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  rowCount: number;
+  profile?: {
+    columns: Array<{
+      name: string;
+      type: string;
+      missing: number;
+      unique: number;
+      min?: unknown;
+      max?: unknown;
+      mean?: number;
+    }>;
+  };
+};
+
+type DuckDatabase = import('@duckdb/duckdb-wasm').AsyncDuckDB;
+type DuckConnection = import('@duckdb/duckdb-wasm').AsyncDuckDBConnection;
+
+let databasePromise: Promise<DuckDatabase> | undefined;
+
+export async function analyzeDataFrame(
+  file: WorkspaceFile,
+  blob: Blob,
+  mode: 'sample' | 'profile' | 'query',
+  query: DataQuery = {},
+): Promise<DataFrameResult> {
+  const database = await getDatabase();
+  const connection = await database.connect();
+  const token = crypto.randomUUID().replaceAll('-', '');
+  const view = `data_${token}`;
+  const registeredFiles: string[] = [];
+  try {
+    await registerTable(database, connection, file, blob, view, registeredFiles);
+    const total = await scalarNumber(connection, `SELECT count(*) AS value FROM ${quoteIdentifier(view)}`);
+
+    if (mode === 'profile') {
+      const profile = await profileTable(connection, view);
+      const sampleQuery = buildDataQuery(view, { ...query, limit: query.limit ?? 20 });
+      const sample = await queryRows(connection, sampleQuery);
+      return {
+        engine: 'DuckDB-Wasm',
+        summary: `Profiled ${total.toLocaleString()} rows across ${profile.columns.length} columns locally.`,
+        columns: sample.columns,
+        rows: sample.rows,
+        rowCount: total,
+        profile,
+      };
+    }
+
+    const sql = buildDataQuery(view, mode === 'sample' ? { ...query, limit: query.limit ?? 20 } : query);
+    const result = await queryRows(connection, sql);
+    return {
+      engine: 'DuckDB-Wasm',
+      summary: `${mode === 'query' ? 'Computed' : 'Sampled'} ${result.rows.length.toLocaleString()} rows from ${total.toLocaleString()} source rows locally.`,
+      columns: result.columns,
+      rows: result.rows,
+      rowCount: total,
+    };
+  } finally {
+    await connection.query(`DROP VIEW IF EXISTS ${quoteIdentifier(view)}`);
+    await connection.close();
+    await Promise.all(registeredFiles.map((name) => database.dropFile(name)));
+  }
+}
+
+export async function convertDataFrame(
+  file: WorkspaceFile,
+  blob: Blob,
+  format: 'csv' | 'json' | 'jsonl' | 'xlsx' | 'parquet',
+  query: DataQuery = {},
+) {
+  const database = await getDatabase();
+  const connection = await database.connect();
+  const token = crypto.randomUUID().replaceAll('-', '');
+  const view = `data_${token}`;
+  const registeredFiles: string[] = [];
+  let outputFile: string | undefined;
+  try {
+    await registerTable(database, connection, file, blob, view, registeredFiles);
+    const sql = buildDataQuery(view, query);
+    if (format === 'parquet') {
+      outputFile = `output_${token}.parquet`;
+      await connection.query(`COPY (${sql}) TO ${quoteLiteral(outputFile)} (FORMAT PARQUET, COMPRESSION ZSTD)`);
+      const bytes = await database.copyFileToBuffer(outputFile);
+      return new Blob([copyArrayBuffer(bytes)], { type: 'application/vnd.apache.parquet' });
+    }
+
+    const result = await queryRows(connection, sql);
+    if (format === 'json') {
+      return new Blob([JSON.stringify(result.rows, null, 2)], { type: 'application/json' });
+    }
+    if (format === 'jsonl') {
+      return new Blob([result.rows.map((row) => JSON.stringify(row)).join('\n')], { type: 'application/x-ndjson' });
+    }
+    if (format === 'xlsx') {
+      const workbook = await import('exceljs').then(({ default: ExcelJS }) => new ExcelJS.Workbook());
+      const sheet = workbook.addWorksheet('Data');
+      sheet.addRow(result.columns);
+      result.rows.forEach((row) => sheet.addRow(result.columns.map((column) => row[column] ?? null)));
+      sheet.getRow(1).font = { bold: true };
+      sheet.views = [{ state: 'frozen', ySplit: 1 }];
+      const bytes = await workbook.xlsx.writeBuffer();
+      return new Blob([copyArrayBuffer(new Uint8Array(bytes))], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+    }
+    return new Blob([
+      [result.columns.map(csvCell).join(','), ...result.rows.map((row) => result.columns.map((column) => csvCell(row[column])).join(','))].join('\n'),
+    ], { type: 'text/csv' });
+  } finally {
+    await connection.query(`DROP VIEW IF EXISTS ${quoteIdentifier(view)}`);
+    await connection.close();
+    if (outputFile) registeredFiles.push(outputFile);
+    await Promise.all(registeredFiles.map((name) => database.dropFile(name)));
+  }
+}
+
+export function buildDataQuery(view: string, query: DataQuery) {
+  const groupBy = query.groupBy?.map(quoteIdentifier) ?? [];
+  const aggregations = query.aggregations?.map((aggregation) => {
+    const source = aggregation.operation === 'count' && !aggregation.column
+      ? '*'
+      : quoteIdentifier(requiredColumn(aggregation.column, aggregation.operation));
+    const expression = {
+      count: `count(${source})`,
+      sum: `sum(${source})`,
+      mean: `avg(${source})`,
+      min: `min(${source})`,
+      max: `max(${source})`,
+      median: `median(${source})`,
+      nunique: `count(DISTINCT ${source})`,
+    }[aggregation.operation];
+    const alias = aggregation.as ?? `${aggregation.operation}_${aggregation.column ?? 'rows'}`;
+    return `${expression} AS ${quoteIdentifier(alias)}`;
+  }) ?? [];
+  const projection = aggregations.length
+    ? [...groupBy, ...aggregations].join(', ')
+    : query.select?.length
+      ? query.select.map(quoteIdentifier).join(', ')
+      : '*';
+  const filters = query.filters?.map(filterSql) ?? [];
+  const order = query.sort?.map((item) => `${quoteIdentifier(item.column)} ${(item.direction ?? 'asc').toUpperCase()}`) ?? [];
+  const parts = [`SELECT ${projection} FROM ${quoteIdentifier(view)}`];
+  if (filters.length) parts.push(`WHERE ${filters.join(' AND ')}`);
+  if (aggregations.length && groupBy.length) parts.push(`GROUP BY ${groupBy.join(', ')}`);
+  if (order.length) parts.push(`ORDER BY ${order.join(', ')}`);
+  if (query.limit != null) parts.push(`LIMIT ${nonNegativeInteger(query.limit, 'limit')}`);
+  if (query.offset != null) parts.push(`OFFSET ${nonNegativeInteger(query.offset, 'offset')}`);
+  return parts.join(' ');
+}
+
+async function getDatabase() {
+  databasePromise ??= createDatabase();
+  return databasePromise;
+}
+
+async function createDatabase() {
+  const duckdb = await import('@duckdb/duckdb-wasm');
+  const workerUrl = URL.createObjectURL(new Blob([duckdbWorkerSource], { type: 'text/javascript' }));
+  const worker = new Worker(workerUrl);
+  const database = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
+  try {
+    await database.instantiate(new URL(duckdbWasm, window.location.href).toString());
+  } finally {
+    URL.revokeObjectURL(workerUrl);
+  }
+  return database;
+}
+
+async function registerTable(
+  database: DuckDatabase,
+  connection: DuckConnection,
+  file: WorkspaceFile,
+  blob: Blob,
+  view: string,
+  registeredFiles: string[],
+) {
+  const extension = file.name.split('.').pop()?.toLowerCase();
+  let inputFile = `input_${view}.${extension ?? 'data'}`;
+  let source: string;
+  if (extension === 'xlsx') {
+    const workbook = await import('exceljs').then(({ default: ExcelJS }) => new ExcelJS.Workbook());
+    await workbook.xlsx.load(await blob.arrayBuffer());
+    const sheet = workbook.worksheets[0];
+    if (!sheet) throw new Error('The workbook has no worksheets.');
+    const values = sheet.getRows(1, sheet.actualRowCount)?.map((row) => normalizeExcelValues(row.values)) ?? [];
+    const columns = values[0]?.map((value, index) => String(value ?? `column_${index + 1}`)) ?? [];
+    const rows = values.slice(1).map((row) => Object.fromEntries(columns.map((column, index) => [column, row[index] ?? null])));
+    inputFile = `input_${view}.json`;
+    await database.registerFileText(inputFile, JSON.stringify(rows));
+    source = `read_json_auto(${quoteLiteral(inputFile)}, format='array')`;
+  } else {
+    await database.registerFileBuffer(inputFile, new Uint8Array(await blob.arrayBuffer()));
+    if (extension === 'parquet') source = `read_parquet(${quoteLiteral(inputFile)})`;
+    else if (extension === 'json' || extension === 'jsonl') source = `read_json_auto(${quoteLiteral(inputFile)})`;
+    else source = `read_csv_auto(${quoteLiteral(inputFile)}, header=true, sample_size=-1)`;
+  }
+  registeredFiles.push(inputFile);
+  await connection.query(`CREATE VIEW ${quoteIdentifier(view)} AS SELECT * FROM ${source}`);
+}
+
+async function profileTable(connection: DuckConnection, view: string) {
+  const description = await queryRows(connection, `DESCRIBE SELECT * FROM ${quoteIdentifier(view)}`);
+  const columns = await Promise.all(description.rows.map(async (item) => {
+    const name = String(item.column_name);
+    const type = String(item.column_type);
+    const identifier = quoteIdentifier(name);
+    const numeric = /^(?:TINY|SMALL|BIG|HUGE|U)?INT|DECIMAL|DOUBLE|FLOAT|REAL/.test(type);
+    const stats = await queryRows(connection, `SELECT count(*) - count(${identifier}) AS missing, count(DISTINCT ${identifier}) AS unique_count${numeric ? `, min(${identifier}) AS min_value, max(${identifier}) AS max_value, avg(${identifier}) AS mean_value` : ''} FROM ${quoteIdentifier(view)}`);
+    const row = stats.rows[0] ?? {};
+    return {
+      name,
+      type,
+      missing: Number(row.missing ?? 0),
+      unique: Number(row.unique_count ?? 0),
+      ...(numeric ? { min: row.min_value, max: row.max_value, mean: Number(row.mean_value) } : {}),
+    };
+  }));
+  return { columns };
+}
+
+async function scalarNumber(connection: DuckConnection, sql: string) {
+  const result = await queryRows(connection, sql);
+  return Number(result.rows[0]?.value ?? 0);
+}
+
+async function queryRows(connection: DuckConnection, sql: string) {
+  const table = await connection.query(sql);
+  const columns = table.schema.fields.map((field) => field.name);
+  const rows = table.toArray().map((source) => Object.fromEntries(columns.map((column) => [column, normalizeDuckValue(source[column])])));
+  return { columns, rows };
+}
+
+function filterSql(filter: DataFilter) {
+  const column = quoteIdentifier(filter.column);
+  if (filter.operator === 'is_null') return `${column} IS NULL`;
+  if (filter.operator === 'not_null') return `${column} IS NOT NULL`;
+  if (filter.operator === 'in') {
+    if (!Array.isArray(filter.value) || !filter.value.length) throw new Error('The in filter requires a non-empty value array.');
+    return `${column} IN (${filter.value.map(quoteLiteral).join(', ')})`;
+  }
+  if (filter.operator === 'contains') return `contains(CAST(${column} AS VARCHAR), ${quoteLiteral(filter.value)})`;
+  if (filter.operator === 'starts_with') return `starts_with(CAST(${column} AS VARCHAR), ${quoteLiteral(filter.value)})`;
+  if (filter.operator === 'ends_with') return `ends_with(CAST(${column} AS VARCHAR), ${quoteLiteral(filter.value)})`;
+  const operator = { eq: '=', neq: '<>', gt: '>', gte: '>=', lt: '<', lte: '<=' }[filter.operator];
+  return `${column} ${operator} ${quoteLiteral(filter.value)}`;
+}
+
+function quoteIdentifier(value: string) {
+  if (!value) throw new Error('Column names cannot be empty.');
+  return `"${value.replaceAll('"', '""')}"`;
+}
+
+function quoteLiteral(value: unknown): string {
+  if (value == null) return 'NULL';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('Filter numbers must be finite.');
+    return String(value);
+  }
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+function requiredColumn(column: string | undefined, operation: string) {
+  if (!column) throw new Error(`${operation} requires a column.`);
+  return column;
+}
+
+function nonNegativeInteger(value: number, label: string) {
+  if (!Number.isInteger(value) || value < 0) throw new Error(`${label} must be a non-negative integer.`);
+  return value;
+}
+
+function normalizeDuckValue(value: unknown): unknown {
+  if (typeof value === 'bigint') return Number.isSafeInteger(Number(value)) ? Number(value) : String(value);
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.map(normalizeDuckValue);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalizeDuckValue(item)]));
+  }
+  return value;
+}
+
+function normalizeExcelValues(values: unknown) {
+  const array = Array.isArray(values) ? values.slice(1) : Object.values(values as Record<string, unknown>);
+  return array.map((value) => value && typeof value === 'object' && 'result' in value ? (value as { result: unknown }).result : value);
+}
+
+function csvCell(value: unknown) {
+  const text = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+function copyArrayBuffer(bytes: Uint8Array) {
+  return bytes.slice().buffer as ArrayBuffer;
+}

@@ -1,9 +1,24 @@
 import type { Inspection, WorkspaceFile } from './types';
-import { extractDocxModel, extractPdfModel, patchDocx, patchPdf, type DocxModel, type PdfModel } from './document-engines';
+import { extractDocxModel, extractPdfModel, extractPdfText, patchDocx, patchPdf, type DocxModel, type PdfModel, type PdfTextModel } from './document-engines';
 
 const decodeText = async (blob: Blob) => blob.text();
 
 export type DocumentPreset = 'research' | 'academic' | 'business';
+
+export type DocumentFormatOptions = {
+  preset?: DocumentPreset;
+  pageSize?: 'A4' | 'letter';
+  orientation?: 'portrait' | 'landscape';
+  margins?: { top?: number; right?: number; bottom?: number; left?: number };
+  bodyFont?: string;
+  bodySize?: number;
+  lineSpacing?: number;
+  paragraphAfter?: number;
+  alignment?: 'left' | 'center' | 'right' | 'justify';
+  headerText?: string;
+  footerText?: string;
+  pageNumbers?: boolean;
+};
 
 export type ContentExtraction = {
   kind: WorkspaceFile['kind'];
@@ -13,6 +28,7 @@ export type ContentExtraction = {
   rows?: Array<Record<string, unknown>>;
   document?: DocxModel;
   pdf?: PdfModel;
+  pdfText?: PdfTextModel;
   warnings: string[];
 };
 
@@ -134,12 +150,13 @@ export async function extractContent(file: WorkspaceFile, blob: Blob, limit = 20
   }
 
   if (file.kind === 'pdf') {
-    const pdf = await extractPdfModel(blob);
+    const [pdf, pdfText] = await Promise.all([extractPdfModel(blob), extractPdfText(blob, boundedLimit)]);
     return {
       kind: file.kind,
-      summary: `Extracted a structural model for ${pdf.pages.length} PDF pages.`,
-      text: pdf.pages.slice(0, boundedLimit).map((page) => `Page ${page.page}: ${page.width} × ${page.height}, rotation ${page.rotation}°`).join('\n'),
+      summary: `Extracted structure for ${pdf.pages.length} pages and ${pdfText.characters.toLocaleString()} text characters with PDF.js.`,
+      text: pdfText.pages.map((page) => `Page ${page.page}\n${page.text || '[No text layer]'}`).join('\n\n'),
       pdf,
+      pdfText,
       warnings: [],
     };
   }
@@ -171,40 +188,110 @@ export async function extractContent(file: WorkspaceFile, blob: Blob, limit = 20
   return { kind: file.kind, summary: inspection.title, text: inspection.preview, warnings: inspection.warnings };
 }
 
-export async function formatDocx(blob: Blob, preset: DocumentPreset = 'research') {
+export async function formatDocx(blob: Blob, request: DocumentPreset | DocumentFormatOptions = 'research') {
+  const options = typeof request === 'string' ? { preset: request } : request;
+  const preset = options.preset ?? 'research';
   const mammoth = (await import('mammoth')).default;
-  const { value } = await mammoth.extractRawText(await mammothInput(blob));
-  const { AlignmentType, convertMillimetersToTwip, Document, Footer, Header, HeadingLevel, Packer, PageNumber, Paragraph, TextRun } = await import('docx');
-  const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const { value } = await mammoth.convertToHtml(await mammothInput(blob));
+  const {
+    AlignmentType,
+    convertMillimetersToTwip,
+    Document,
+    Footer,
+    Header,
+    HeadingLevel,
+    PageNumber,
+    PageOrientation,
+    Packer,
+    Paragraph,
+    Table,
+    TableCell,
+    TableRow,
+    TextRun,
+    WidthType,
+  } = await import('docx');
   const styles = {
     research: { label: 'RESEARCH REPORT', accent: '526FB8', font: 'Aptos', margin: 22 },
     academic: { label: 'ACADEMIC MANUSCRIPT', accent: '333333', font: 'Times New Roman', margin: 25.4 },
     business: { label: 'BUSINESS BRIEF', accent: '147D64', font: 'Arial', margin: 20 },
   }[preset];
+  const documentHtml = new DOMParser().parseFromString(value, 'text/html');
+  const bodyFont = options.bodyFont ?? styles.font;
+  const bodySize = options.bodySize ?? 11;
+  const alignment = {
+    left: AlignmentType.LEFT,
+    center: AlignmentType.CENTER,
+    right: AlignmentType.RIGHT,
+    justify: AlignmentType.JUSTIFIED,
+  }[options.alignment ?? 'left'];
+  const headingLevels = [undefined, HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3, HeadingLevel.HEADING_4, HeadingLevel.HEADING_5, HeadingLevel.HEADING_6] as const;
+  const children: Array<InstanceType<typeof Paragraph> | InstanceType<typeof Table>> = [];
+  for (const element of Array.from(documentHtml.body.children)) {
+    if (element.tagName === 'TABLE') {
+      const rows = Array.from(element.querySelectorAll(':scope > tbody > tr, :scope > thead > tr, :scope > tr'));
+      children.push(new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        rows: rows.map((row, rowIndex) => new TableRow({
+          tableHeader: rowIndex === 0,
+          cantSplit: true,
+          children: Array.from(row.querySelectorAll(':scope > th, :scope > td')).map((cell) => new TableCell({
+            children: [new Paragraph({
+              children: [new TextRun({ text: cell.textContent?.trim() ?? '', bold: rowIndex === 0, font: bodyFont, size: bodySize * 2 })],
+              spacing: { before: 60, after: 60 },
+            })],
+          })),
+        })),
+      }));
+      continue;
+    }
+    const elements = element.matches('ul,ol') ? Array.from(element.querySelectorAll(':scope > li')) : [element];
+    for (const block of elements) {
+      const text = block.textContent?.trim();
+      if (!text) continue;
+      const headingLevel = /^H[1-6]$/.test(block.tagName) ? Number(block.tagName.slice(1)) : 0;
+      children.push(new Paragraph({
+        children: [new TextRun({ text, font: bodyFont, size: headingLevel ? Math.max(bodySize * 2, 34 - headingLevel * 2) : bodySize * 2, bold: headingLevel > 0 })],
+        heading: headingLevels[headingLevel],
+        bullet: element.matches('ul') ? { level: 0 } : undefined,
+        alignment,
+        spacing: {
+          line: Math.round((options.lineSpacing ?? 1.15) * 240),
+          after: Math.round((options.paragraphAfter ?? 6) * 20),
+        },
+      }));
+    }
+  }
+  const defaultMargin = styles.margin;
+  const pageDimensions = options.pageSize === 'letter' ? [215.9, 279.4] : [210, 297];
+  const landscape = options.orientation === 'landscape';
+  const headerText = options.headerText ?? `AGENT FILE WORKBENCH · ${styles.label}`;
+  const footerChildren = [new TextRun({ text: options.footerText ? `${options.footerText} · ` : '', color: '687387', size: 16 })];
+  if (options.pageNumbers !== false) footerChildren.push(new TextRun({ children: ['Page ', PageNumber.CURRENT], color: '687387', size: 16 }));
   const document = new Document({
     styles: {
       default: {
-        document: { run: { font: styles.font, size: 22 }, paragraph: { spacing: { line: 276, after: 120 } } },
+        document: { run: { font: bodyFont, size: bodySize * 2 }, paragraph: { spacing: { line: Math.round((options.lineSpacing ?? 1.15) * 240), after: Math.round((options.paragraphAfter ?? 6) * 20) } } },
       },
     },
     sections: [{
       properties: {
         page: {
+          size: {
+            width: convertMillimetersToTwip(landscape ? pageDimensions[1] : pageDimensions[0]),
+            height: convertMillimetersToTwip(landscape ? pageDimensions[0] : pageDimensions[1]),
+            orientation: landscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
+          },
           margin: {
-            top: convertMillimetersToTwip(styles.margin),
-            right: convertMillimetersToTwip(styles.margin),
-            bottom: convertMillimetersToTwip(styles.margin),
-            left: convertMillimetersToTwip(styles.margin),
+            top: convertMillimetersToTwip(options.margins?.top ?? defaultMargin),
+            right: convertMillimetersToTwip(options.margins?.right ?? defaultMargin),
+            bottom: convertMillimetersToTwip(options.margins?.bottom ?? defaultMargin),
+            left: convertMillimetersToTwip(options.margins?.left ?? defaultMargin),
           },
         },
       },
-      headers: { default: new Header({ children: [new Paragraph({ children: [new TextRun({ text: `AGENT FILE WORKBENCH · ${styles.label}`, color: styles.accent, size: 16, bold: true, font: styles.font })] })] }) },
-      footers: { default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.RIGHT, children: [new TextRun({ children: ['Page ', PageNumber.CURRENT], color: '687387', size: 16 })] })] }) },
-      children: lines.map((line, index) => new Paragraph({
-        children: [new TextRun({ text: line, font: styles.font })],
-        heading: index === 0 ? HeadingLevel.TITLE : /^(executive summary|methodology|recommendations)$/i.test(line) ? HeadingLevel.HEADING_1 : undefined,
-        spacing: { after: index === 0 ? 280 : 140 },
-      })),
+      headers: { default: new Header({ children: [new Paragraph({ children: [new TextRun({ text: headerText, color: styles.accent, size: 16, bold: true, font: bodyFont })] })] }) },
+      footers: { default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.RIGHT, children: footerChildren })] }) },
+      children,
     }],
   });
   return Packer.toBlob(document);

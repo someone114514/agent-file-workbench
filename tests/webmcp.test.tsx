@@ -30,14 +30,20 @@ describe('WebMCP tool surface', () => {
     expect(patchTool.inputSchema.properties.action.enum).toEqual(expect.arrayContaining([
       'replace', 'redact', 'append', 'rotate_pages', 'delete_pages', 'reorder_pages', 'watermark',
     ]));
+    expect(patchTool.inputSchema.properties.action.enum).toContain('fill_template');
     const convertTool = registerTool.mock.calls.find(([tool]) => tool.name === 'convert_file')?.[0];
     expect(convertTool.inputSchema.properties.format.enum).toEqual(expect.arrayContaining([
       'pdf', 'docx', 'html', 'markdown', 'text',
     ]));
+    expect(convertTool.inputSchema.properties.format.enum).toEqual(expect.arrayContaining(['jsonl', 'xlsx', 'parquet']));
+    const extractTool = registerTool.mock.calls.find(([tool]) => tool.name === 'extract_content')?.[0];
+    expect(extractTool.inputSchema.properties.mode.enum).toEqual(['semantic', 'sample', 'profile', 'query']);
     const renderTool = registerTool.mock.calls.find(([tool]) => tool.name === 'render_preview')?.[0];
     const workspaceTool = registerTool.mock.calls.find(([tool]) => tool.name === 'workspace_file')?.[0];
     expect(renderTool.annotations.readOnlyHint).toBe(true);
     const historyBefore = JSON.parse((await workspaceTool.execute({ action: 'history' })).content[0].text);
+    const capabilityIndex = JSON.parse((await workspaceTool.execute({ action: 'capabilities' })).content[0].text);
+    expect(capabilityIndex.categories).toContain('document_format');
     await renderTool.execute({});
     const historyAfter = JSON.parse((await workspaceTool.execute({ action: 'history' })).content[0].text);
     expect(historyAfter).toHaveLength(historyBefore.length);
