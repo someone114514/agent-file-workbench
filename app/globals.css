@@ -1074,6 +1074,10 @@ button:focus-visible {
   .inspector-toggle {
     min-height: 44px;
   }
+  .section-title button,
+  .agent-card button {
+    min-height: 44px;
+  }
   .workspace-grid {
     min-height: calc(100vh - 130px);
     grid-template-columns: 1fr;
