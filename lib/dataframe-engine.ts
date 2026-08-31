@@ -37,6 +37,45 @@ export type DataFrameSource = {
   blob: Blob;
 };
 
+export type SpreadsheetCell = {
+  address: string;
+  value?: string | number | boolean | null;
+  formula?: string;
+  result?: string | number | boolean | null;
+  style?: {
+    bold?: boolean;
+    italic?: boolean;
+    fontColor?: string;
+    fillColor?: string;
+    numberFormat?: string;
+    horizontal?: 'left' | 'center' | 'right';
+    vertical?: 'top' | 'middle' | 'bottom';
+    wrapText?: boolean;
+  };
+};
+
+export type SpreadsheetSheetSpec = {
+  name: string;
+  title?: string;
+  headers?: string[];
+  rows?: Array<Array<string | number | boolean | null>>;
+  cells?: SpreadsheetCell[];
+  titleRow?: number;
+  headerRow?: number;
+  freezeRows?: number;
+  freezeColumns?: number;
+  columnWidths?: Record<string, number>;
+  currencyColumns?: string[];
+  percentageColumns?: string[];
+  statusColumn?: string;
+  statusStyles?: Record<string, { fillColor?: string; fontColor?: string; bold?: boolean }>;
+};
+
+export type SpreadsheetWorkbookSpec = {
+  name: string;
+  sheets: SpreadsheetSheetSpec[];
+};
+
 export type DataFrameResult = {
   engine: 'DuckDB-Wasm';
   summary: string;
@@ -165,10 +204,19 @@ export async function convertDataFrame(
 export async function patchSpreadsheet(
   blob: Blob,
   name: string,
-  patch: { sheet?: string; cells?: Array<{ address: string; value?: string | number | boolean | null; formula?: string }> },
+  patch: {
+    sheet?: string;
+    cells?: SpreadsheetCell[];
+    sheetAction?: 'create' | 'rename' | 'delete' | 'configure';
+    newSheetName?: string;
+    sheetIndex?: number;
+    title?: string;
+    freezeRows?: number;
+    freezeColumns?: number;
+    columnWidths?: Record<string, number>;
+  },
 ) {
   if (!/\.xlsx$/i.test(name)) throw new Error('Cell updates currently require an XLSX workbook.');
-  if (!patch.cells?.length) throw new Error('cells is required for set_cells.');
   const workbook = await import('exceljs').then(({ default: ExcelJS }) => new ExcelJS.Workbook());
   await workbook.xlsx.load(await blob.arrayBuffer());
   const sheet = patch.sheet ? workbook.getWorksheet(patch.sheet) : workbook.worksheets[0];
@@ -176,19 +224,141 @@ export async function patchSpreadsheet(
     const available = workbook.worksheets.map((item) => item.name).join(', ');
     throw new Error(patch.sheet ? `Worksheet ${patch.sheet} was not found. Available sheets: ${available}.` : 'The workbook has no worksheets.');
   }
-  for (const update of patch.cells) {
-    const cell = sheet.getCell(update.address);
-    if (update.formula != null) cell.value = { formula: update.formula.replace(/^=/, '') };
-    else cell.value = update.value ?? null;
+  let changes = 0;
+  if (patch.sheetAction === 'create') {
+    if (!patch.newSheetName?.trim()) throw new Error('newSheetName is required when creating a worksheet.');
+    if (workbook.getWorksheet(patch.newSheetName)) throw new Error(`Worksheet ${patch.newSheetName} already exists.`);
+    workbook.addWorksheet(patch.newSheetName);
+    changes += 1;
+  } else if (patch.sheetAction === 'rename') {
+    if (!patch.newSheetName?.trim()) throw new Error('newSheetName is required when renaming a worksheet.');
+    if (workbook.getWorksheet(patch.newSheetName)) throw new Error(`Worksheet ${patch.newSheetName} already exists.`);
+    sheet.name = patch.newSheetName;
+    changes += 1;
+  } else if (patch.sheetAction === 'delete') {
+    if (workbook.worksheets.length <= 1) throw new Error('An XLSX workbook must keep at least one worksheet.');
+    workbook.removeWorksheet(sheet.id);
+    changes += 1;
+  } else {
+    if (!patch.cells?.length && patch.sheetAction !== 'configure') throw new Error('cells is required for set_cells.');
+    for (const update of patch.cells ?? []) {
+      applySpreadsheetCell(sheet.getCell(update.address), update);
+      changes += 1;
+    }
+    if (patch.sheetAction === 'configure' || patch.freezeRows != null || patch.freezeColumns != null || patch.columnWidths) {
+      configureSpreadsheetSheet(sheet, patch);
+      changes += 1;
+    }
   }
   const bytes = await workbook.xlsx.writeBuffer();
   return {
     blob: new Blob([new Uint8Array(bytes).slice().buffer as ArrayBuffer], {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     }),
-    changes: patch.cells.length,
+    changes,
     warnings: [] as string[],
   };
+}
+
+export async function createSpreadsheetWorkbook(spec: SpreadsheetWorkbookSpec) {
+  if (!spec.name.trim()) throw new Error('Workbook name is required.');
+  if (!spec.sheets.length) throw new Error('At least one worksheet is required.');
+  const ExcelJS = (await import('exceljs')).default;
+  const workbook = new ExcelJS.Workbook();
+  for (const sheetSpec of spec.sheets) {
+    if (!sheetSpec.name.trim()) throw new Error('Worksheet names cannot be empty.');
+    if (workbook.getWorksheet(sheetSpec.name)) throw new Error(`Worksheet ${sheetSpec.name} already exists.`);
+    const sheet = workbook.addWorksheet(sheetSpec.name);
+    const titleRow = sheetSpec.titleRow ?? (sheetSpec.title ? 1 : undefined);
+    const headerRow = sheetSpec.headerRow ?? (sheetSpec.headers || sheetSpec.rows ? (titleRow ? titleRow + 1 : 1) : undefined);
+    if (sheetSpec.title && titleRow) {
+      const cell = sheet.getCell(titleRow, 1);
+      cell.value = sheetSpec.title;
+      cell.font = { bold: true, size: 16, color: { argb: 'FF17365D' } };
+    }
+    if (sheetSpec.headers && headerRow) {
+      sheet.getRow(headerRow).values = sheetSpec.headers;
+      styleSpreadsheetHeader(sheet.getRow(headerRow));
+    }
+    if (sheetSpec.rows && headerRow) {
+      const firstDataRow = sheetSpec.headers ? headerRow + 1 : headerRow;
+      sheetSpec.rows.forEach((row, index) => { sheet.getRow(firstDataRow + index).values = row; });
+    }
+    for (const cellSpec of sheetSpec.cells ?? []) applySpreadsheetCell(sheet.getCell(cellSpec.address), cellSpec);
+    const firstDataRow = headerRow ? (sheetSpec.headers ? headerRow + 1 : headerRow) : undefined;
+    const lastDataRow = firstDataRow == null ? undefined : firstDataRow + (sheetSpec.rows?.length ?? 0) - 1;
+    applyColumnFormats(sheet, sheetSpec, headerRow, lastDataRow);
+    if (sheetSpec.statusColumn && sheetSpec.statusStyles) applyStatusStyles(sheet, sheetSpec.statusColumn, sheetSpec.statusStyles, headerRow, lastDataRow);
+    configureSpreadsheetSheet(sheet, sheetSpec);
+  }
+  const bytes = await workbook.xlsx.writeBuffer();
+  return {
+    blob: new Blob([new Uint8Array(bytes).slice().buffer as ArrayBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+    changes: spec.sheets.length,
+    warnings: [] as string[],
+    name: spec.name,
+  };
+}
+
+function applySpreadsheetCell(cell: import('exceljs').Cell, update: SpreadsheetCell) {
+  if (update.formula != null) cell.value = { formula: update.formula.replace(/^=/, ''), ...(update.result == null ? {} : { result: update.result }) };
+  else cell.value = update.value ?? null;
+  if (!update.style) return;
+  const style = update.style;
+  if (style.bold != null || style.italic != null || style.fontColor) cell.font = { ...cell.font, ...(style.bold == null ? {} : { bold: style.bold }), ...(style.italic == null ? {} : { italic: style.italic }), ...(style.fontColor ? { color: { argb: normalizeColor(style.fontColor) } } : {}) };
+  if (style.fillColor) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: normalizeColor(style.fillColor) } };
+  if (style.numberFormat) cell.numFmt = style.numberFormat;
+  if (style.horizontal || style.vertical || style.wrapText != null) cell.alignment = { ...cell.alignment, ...(style.horizontal ? { horizontal: style.horizontal } : {}), ...(style.vertical ? { vertical: style.vertical } : {}), ...(style.wrapText == null ? {} : { wrapText: style.wrapText }) };
+}
+
+function styleSpreadsheetHeader(row: import('exceljs').Row) {
+  row.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF17365D' } };
+  row.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+}
+
+function configureSpreadsheetSheet(sheet: import('exceljs').Worksheet, spec: { freezeRows?: number; freezeColumns?: number; columnWidths?: Record<string, number> }) {
+  const freezeRows = spec.freezeRows ?? 0;
+  const freezeColumns = spec.freezeColumns ?? 0;
+  if (freezeRows || freezeColumns) sheet.views = [{ state: 'frozen', ySplit: freezeRows, xSplit: freezeColumns }];
+  for (const [column, width] of Object.entries(spec.columnWidths ?? {})) {
+    const index = /^[A-Z]+$/i.test(column) ? columnLettersToNumber(column) : Number(column);
+    if (Number.isInteger(index) && index > 0 && Number.isFinite(width) && width > 0) sheet.getColumn(index).width = width;
+  }
+}
+
+function applyColumnFormats(sheet: import('exceljs').Worksheet, spec: SpreadsheetSheetSpec, headerRow?: number, lastRow?: number) {
+  if (!headerRow || !lastRow) return;
+  const headers = sheet.getRow(headerRow).values as unknown[];
+  for (const column of spec.currencyColumns ?? []) {
+    const index = headers.findIndex((value) => value === column);
+    if (index > 0) for (let row = headerRow + 1; row <= lastRow; row += 1) sheet.getCell(row, index).numFmt = '$#,##0.00;[Red]-$#,##0.00';
+  }
+  for (const column of spec.percentageColumns ?? []) {
+    const index = headers.findIndex((value) => value === column);
+    if (index > 0) for (let row = headerRow + 1; row <= lastRow; row += 1) sheet.getCell(row, index).numFmt = '0.0%';
+  }
+}
+
+function applyStatusStyles(sheet: import('exceljs').Worksheet, column: string, styles: NonNullable<SpreadsheetSheetSpec['statusStyles']>, headerRow?: number, lastRow?: number) {
+  if (!headerRow || !lastRow) return;
+  const headers = sheet.getRow(headerRow).values as unknown[];
+  const index = headers.findIndex((value) => value === column);
+  if (index <= 0) return;
+  for (let row = headerRow + 1; row <= lastRow; row += 1) {
+    const value = String(sheet.getCell(row, index).value ?? '');
+    const style = styles[value];
+    if (style) applySpreadsheetCell(sheet.getCell(row, index), { address: sheet.getCell(row, index).address, value: sheet.getCell(row, index).value as string, style });
+  }
+}
+
+function columnLettersToNumber(value: string) {
+  return value.toUpperCase().split('').reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0);
+}
+
+function normalizeColor(value: string) {
+  const hex = value.replace(/^#/, '').toUpperCase();
+  return (hex.length === 6 ? `FF${hex}` : hex).slice(0, 8);
 }
 
 export function buildDataQuery(view: string, query: DataQuery) {

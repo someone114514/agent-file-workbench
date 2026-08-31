@@ -56,10 +56,52 @@ describe('DOCX document engine', () => {
     expect(model.paragraphs.slice(-2).map((paragraph) => paragraph.text)).toEqual(['Recommendation one', 'Recommendation two']);
   });
 
+  it('inserts semantic paragraphs, deletes targets, and removes comment package parts', async () => {
+    const JSZip = (await import('jszip')).default;
+    const sourceZip = await JSZip.loadAsync(await sampleDocx().then((blob) => blob.arrayBuffer()));
+    const documentXml = await sourceZip.file('word/document.xml')!.async('text');
+    sourceZip.file('word/document.xml', documentXml.replace('</w:body>', '<w:p><w:r><w:t>Drafting note: remove</w:t></w:r></w:p></w:body>').replace('</w:p>', '<w:commentRangeStart w:id="0"/></w:p>'));
+    sourceZip.file('word/comments.xml', '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0"><w:p/></w:comment></w:comments>');
+    const sourceBytes = await sourceZip.generateAsync({ type: 'uint8array' });
+    const source = new Blob([sourceBytes.buffer as ArrayBuffer], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+    const inserted = await patchDocx(source, {
+      action: 'insert_paragraphs',
+      paragraphs: [
+        { anchor: 'Quarterly report', position: 'after', text: '7. Subprocessors', style: 'Heading1' },
+        { anchor: '7. Subprocessors', position: 'after', text: 'Vendor will provide notice.', style: 'Normal' },
+      ],
+    });
+    const cleaned = await patchDocx(inserted.blob, { action: 'remove_comments' });
+    const deleted = await patchDocx(cleaned.blob, { action: 'delete_paragraphs', paragraphTargets: [{ anchor: 'Drafting note: remove' }] });
+    const model = await extractDocxModel(deleted.blob);
+    expect(model.headings).toContainEqual({ level: 1, text: '7. Subprocessors' });
+    expect(model.paragraphs.map((paragraph) => paragraph.text)).not.toContain('Drafting note: remove');
+    expect(model.comments).toBe(0);
+    const cleanedZip = await JSZip.loadAsync(await deleted.blob.arrayBuffer());
+    expect(cleanedZip.file('word/comments.xml')).toBeNull();
+    expect(cleanedZip.file('word/document.xml')!.async('text')).resolves.not.toContain('commentRangeStart');
+  });
+
   it('updates a DOCX table cell by semantic coordinates', async () => {
     const updated = await patchDocx(await sampleDocx(), { action: 'set_table_cell', table: 1, row: 1, column: 2, text: 'Net sales' });
     expect(updated.changes).toBe(1);
     expect((await extractDocxModel(updated.blob)).tables[0].rows).toEqual([['Region', 'Net sales']]);
+  });
+
+  it('fills template fields and updates multiple DOCX table cells atomically', async () => {
+    const updated = await patchDocx(await sampleDocx(), {
+      action: 'fill_template',
+      values: { client: 'Northstar' },
+      tableCells: [
+        { table: 1, row: 1, column: 1, text: 'Region name' },
+        { table: 1, row: 1, column: 2, text: 'Q2 Revenue' },
+      ],
+    });
+    const model = await extractDocxModel(updated.blob);
+
+    expect(updated.changes).toBe(3);
+    expect(model.paragraphs.some((paragraph) => paragraph.text === 'Prepared for Northstar')).toBe(true);
+    expect(model.tables[0].rows).toEqual([['Region name', 'Q2 Revenue']]);
   });
 
   it('fills template fields and applies configurable semantic formatting', async () => {
@@ -151,6 +193,13 @@ describe('PDF document engine', () => {
     expect(filled.changes).toBe(2);
     expect((await extractPdfModel(filled.blob)).fields).toHaveLength(2);
     const flattened = await patchPdf(filled.blob, { action: 'fill_form', formValues: { client: 'Approved' }, flatten: true });
-    expect((await extractPdfModel(flattened.blob)).fields).toHaveLength(0);
+    const flattenedModel = await extractPdfModel(flattened.blob);
+    expect(flattenedModel.fields).toHaveLength(0);
+    expect(flattenedModel.pages.every((page) => page.annotations === 0)).toBe(true);
+  });
+
+  it('writes PDF author metadata', async () => {
+    const updated = await patchPdf(await samplePdf(1), { action: 'set_properties', title: 'Packet', author: 'Northstar' });
+    expect((await extractPdfModel(updated.blob)).properties).toMatchObject({ title: 'Packet', author: 'Northstar' });
   });
 });

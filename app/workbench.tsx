@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   Sparkles,
   Table2,
+  Trash2,
   Undo2,
   Upload,
   Video,
@@ -50,10 +51,12 @@ import {
 } from "../lib/engines";
 import {
   analyzeDataFrame,
+  createSpreadsheetWorkbook,
   convertDataFrame,
   patchSpreadsheet,
   type DataFrameSource,
   type DataQuery,
+  type SpreadsheetWorkbookSpec,
 } from "../lib/dataframe-engine";
 import {
   convertDocx,
@@ -147,15 +150,22 @@ const icons = {
   media: Video,
 };
 
+const emptyInspection: Inspection = {
+  title: "Workspace ready",
+  facts: [],
+  warnings: [],
+  preview: "Drop a file to reveal the tools for its format.",
+};
+
 export function Workbench() {
   const [workspace, setWorkspace] = useState<"research" | "operations">(
     "research",
   );
-  const [files, setFiles] = useState<WorkspaceFile[]>(demoFiles);
-  const [activeId, setActiveId] = useState("brief");
-  const [history, setHistory] = useState<OperationRecord[]>(demoHistory);
-  const [inspection, setInspection] = useState<Inspection>(demoInspection.docx);
-  const [notice, setNotice] = useState("Research Report workspace loaded");
+  const [files, setFiles] = useState<WorkspaceFile[]>([]);
+  const [activeId, setActiveId] = useState("");
+  const [history, setHistory] = useState<OperationRecord[]>([]);
+  const [inspection, setInspection] = useState<Inspection>(emptyInspection);
+  const [notice, setNotice] = useState("Quick workspace ready");
   const [busy, setBusy] = useState(false);
   const [mobileFiles, setMobileFiles] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -167,6 +177,13 @@ export function Workbench() {
   const [pageOrder, setPageOrder] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const activeFile = files.find((file) => file.id === activeId) ?? files[0];
+  const isQuickWorkspace = files.length === 0 || files.some((file) => !file.demo);
+
+  const resolveFile = useCallback((fileId?: string) => {
+    const target = fileId ? files.find((file) => file.id === fileId) : activeFile;
+    if (!target) throw new Error(fileId ? `File ${fileId} does not exist in this workspace.` : "No file is selected.");
+    return target;
+  }, [activeFile, files]);
 
   useEffect(() => {
     Promise.all([loadFiles(), loadHistory()]).then(
@@ -176,6 +193,11 @@ export function Workbench() {
           setHistory(storedHistory);
           setActiveId(storedFiles[0].id);
           setNotice("Local workspace restored");
+        } else {
+          setFiles([]);
+          setHistory([]);
+          setActiveId("");
+          setInspection(emptyInspection);
         }
       },
     );
@@ -241,23 +263,25 @@ export function Workbench() {
       output?: Blob,
       changes?: Partial<WorkspaceFile>,
       warnings?: string[],
+      targetFile?: WorkspaceFile,
     ) => {
-      if (!activeFile) return;
-      const fromVersion = activeFile.version;
-      const toVersion = ["inspect", "extract", "data_analysis", "preview", "validate", "export"].includes(operation)
+      const target = targetFile ?? activeFile;
+      if (!target) return;
+      const fromVersion = target.version;
+      const toVersion = ["inspect", "extract", "data_analysis", "preview", "validate", "export", "rename"].includes(operation)
         ? fromVersion
         : fromVersion + 1;
       const next = {
-        ...activeFile,
+        ...target,
         ...changes,
         version: toVersion,
-        size: output?.size ?? activeFile.size,
+        size: output?.size ?? target.size,
         updatedAt: Date.now(),
       };
-      if (!activeFile.demo) await saveFile(next, output);
+      if (!target.demo) await saveFile(next, output);
       const record: OperationRecord = {
         id: crypto.randomUUID(),
-        fileId: activeFile.id,
+        fileId: target.id,
         actor,
         operation,
         summary,
@@ -266,9 +290,9 @@ export function Workbench() {
         timestamp: Date.now(),
         warnings,
       };
-      if (!activeFile.demo) await saveHistory(record);
+      if (!target.demo) await saveHistory(record);
       setFiles((current) =>
-        current.map((file) => (file.id === activeFile.id ? next : file)),
+        current.map((file) => (file.id === target.id ? next : file)),
       );
       setHistory((current) => [record, ...current]);
       setNotice(summary);
@@ -279,7 +303,6 @@ export function Workbench() {
 
   const createDerivedFile = useCallback(
     async (blob: Blob, name: string, summary: string, actor: OperationRecord["actor"] = "agent") => {
-      if (!activeFile) throw new Error("No file is selected.");
       const now = Date.now();
       const meta: WorkspaceFile = {
         id: crypto.randomUUID(),
@@ -319,37 +342,63 @@ export function Workbench() {
       setNotice(summary);
       return meta;
     },
-    [activeFile],
+    [],
   );
+
+  const inspectTarget = useCallback(async (target: WorkspaceFile) => {
+    const blob = target.demo ? undefined : await getFileBlob(target.id, target.version);
+    return target.demo ? demoInspection[target.kind] : inspectBlob(target, blob);
+  }, []);
 
   const inspectActive = useCallback(
-    async (actor: OperationRecord["actor"] = "human") => {
-      if (!activeFile) throw new Error("No file is selected.");
+    async (actor: OperationRecord["actor"] = "human", fileId?: string) => {
+      const target = resolveFile(fileId);
       setBusy(true);
-      const blob = activeFile.demo
-        ? undefined
-        : await getFileBlob(activeFile.id, activeFile.version);
-      const result = activeFile.demo
-        ? demoInspection[activeFile.kind]
-        : await inspectBlob(activeFile, blob);
-      setInspection(result);
-      await recordOperation("inspect", `Inspected ${activeFile.name}`, actor);
-      setBusy(false);
-      return result;
+      try {
+        const result = await inspectTarget(target);
+        setInspection(result);
+        if (fileId) setActiveId(target.id);
+        await recordOperation("inspect", `Inspected ${target.name}`, actor, undefined, undefined, undefined, target);
+        return result;
+      } finally {
+        setBusy(false);
+      }
     },
-    [activeFile, recordOperation],
+    [inspectTarget, recordOperation, resolveFile],
   );
 
+  const validateTarget = useCallback(async (target: WorkspaceFile, actor: OperationRecord["actor"] = "human") => {
+    const result = await inspectTarget(target);
+    setInspection(result);
+    await recordOperation(
+      "validate",
+      result.warnings.length
+        ? `Validation passed with ${result.warnings.length} compatibility warning${result.warnings.length > 1 ? "s" : ""}`
+        : "Validation passed",
+      actor,
+      undefined,
+      undefined,
+      undefined,
+      target,
+    );
+    return {
+      passed: true,
+      status: result.warnings.length ? "valid_with_warnings" : "valid",
+      facts: result.facts,
+      warnings: result.warnings,
+    };
+  }, [inspectTarget, recordOperation]);
+
   const extractActive = useCallback(
-    async (limit = 20, actor: OperationRecord["actor"] = "human") => {
-      if (!activeFile) throw new Error("No file is selected.");
-      const blob = activeFile.demo ? undefined : await getFileBlob(activeFile.id, activeFile.version);
+    async (limit = 20, actor: OperationRecord["actor"] = "human", fileId?: string) => {
+      const target = resolveFile(fileId);
+      const blob = target.demo ? undefined : await getFileBlob(target.id, target.version);
       if (!blob) {
-        const result = demoInspection[activeFile.kind];
-        await recordOperation("extract", `Extracted demo content from ${activeFile.name}`, actor);
-        return { kind: activeFile.kind, summary: result.title, text: result.preview, warnings: result.warnings };
+        const result = demoInspection[target.kind];
+        await recordOperation("extract", `Extracted demo content from ${target.name}`, actor, undefined, undefined, undefined, target);
+        return { kind: target.kind, summary: result.title, text: result.preview, warnings: result.warnings };
       }
-      const result = await extractContent(activeFile, blob, limit);
+      const result = await extractContent(target, blob, limit);
       const facts = result.document
         ? [
             { label: "Paragraphs", value: String(result.document.paragraphs.length) },
@@ -374,10 +423,11 @@ export function Workbench() {
         warnings: result.warnings,
         preview: result.text ?? JSON.stringify(result.rows?.slice(0, 12) ?? [], null, 2),
       });
-      await recordOperation("extract", result.summary, actor);
+      if (fileId) setActiveId(target.id);
+      await recordOperation("extract", result.summary, actor, undefined, undefined, undefined, target);
       return result;
     },
-    [activeFile, recordOperation],
+    [recordOperation, resolveFile],
   );
 
   const loadDataSources = useCallback(async (query: DataQuery): Promise<DataFrameSource[]> => {
@@ -401,16 +451,18 @@ export function Workbench() {
       mode: "sample" | "profile" | "query",
       query: DataQuery = {},
       actor: OperationRecord["actor"] = "agent",
+      fileId?: string,
     ) => {
-      if (!activeFile || activeFile.kind !== "table") throw new Error("Select a dataset before running DataFrame analysis.");
-      if (activeFile.demo) {
+      const target = resolveFile(fileId);
+      if (target.kind !== "table") throw new Error("Select a dataset before running DataFrame analysis.");
+      if (target.demo) {
         const result = demoInspection.table;
-        await recordOperation("data_analysis", `Ran a demo ${mode} analysis`, actor);
+        await recordOperation("data_analysis", `Ran a demo ${mode} analysis`, actor, undefined, undefined, undefined, target);
         return { engine: "demo", mode, summary: result.title, preview: result.preview, warnings: result.warnings };
       }
-      const source = await getFileBlob(activeFile.id, activeFile.version);
+      const source = await getFileBlob(target.id, target.version);
       if (!source) throw new Error("The selected dataset version has no local binary.");
-      const result = await analyzeDataFrame(activeFile, source, mode, query, await loadDataSources(query));
+      const result = await analyzeDataFrame(target, source, mode, query, await loadDataSources(query));
       setInspection({
         title: mode === "profile" ? "DataFrame profile" : "DataFrame result",
         facts: [
@@ -422,43 +474,48 @@ export function Workbench() {
         warnings: [],
         preview: JSON.stringify(result.profile ?? result.rows.slice(0, 20), null, 2),
       });
-      await recordOperation("data_analysis", result.summary, actor);
+      if (fileId) setActiveId(target.id);
+      await recordOperation("data_analysis", result.summary, actor, undefined, undefined, undefined, target);
       return result;
     },
-    [activeFile, loadDataSources, recordOperation],
+    [loadDataSources, recordOperation, resolveFile],
   );
 
   const formatActive = useCallback(
-    async (request: DocumentPreset | DocumentFormatOptions = "research", actor: OperationRecord["actor"] = "human") => {
-      if (!activeFile || activeFile.kind !== "docx") throw new Error("Select a DOCX before formatting a document.");
+    async (request: DocumentPreset | DocumentFormatOptions = "research", actor: OperationRecord["actor"] = "human", fileId?: string, validate = false) => {
+      const target = resolveFile(fileId);
+      if (target.kind !== "docx") throw new Error("Select a DOCX before formatting a document.");
       const preset = typeof request === "string" ? request : request.preset ?? "research";
-      if (activeFile.demo) {
-        await recordOperation("format", `Applied the ${preset} document preset`, actor);
+      if (target.demo) {
+        await recordOperation("format", `Applied the ${preset} document preset`, actor, undefined, undefined, undefined, target);
         return { preset, options: typeof request === "string" ? undefined : request, demo: true };
       }
-      const source = await getFileBlob(activeFile.id, activeFile.version);
+      const source = await getFileBlob(target.id, target.version);
       if (!source) throw new Error("The selected DOCX version has no local binary.");
       const output = await formatDocx(source, request);
-      const updated = await recordOperation("format", `Applied ${preset} semantic document formatting`, actor, output);
+      const updated = await recordOperation("format", `Applied ${preset} semantic document formatting`, actor, output, undefined, undefined, target);
+      const validation = validate && updated ? await validateTarget(updated, actor) : undefined;
+      if (fileId) setActiveId(target.id);
       return {
         artifact: updated ? { id: updated.id, name: updated.name, version: updated.version, bytes: updated.size } : null,
         operation: "format_document",
         preset,
-        next: ["render_preview", "validate_file"],
+        validation,
+        next: validate ? ["render_preview"] : ["render_preview", "validate_file"],
       };
     },
-    [activeFile, recordOperation],
+    [recordOperation, resolveFile, validateTarget],
   );
 
   const convertActive = useCallback(
-    async (format: string, options: { pages?: number[]; fileIds?: string[]; data?: DataQuery } = {}, actor: OperationRecord["actor"] = "human") => {
-      if (!activeFile) throw new Error("No file is selected.");
-      if (activeFile.demo) throw new Error("Add a local file before creating a converted output.");
-      const source = await getFileBlob(activeFile.id, activeFile.version);
+    async (format: string, options: { pages?: number[]; fileIds?: string[]; data?: DataQuery; validate?: boolean; outputName?: string } = {}, actor: OperationRecord["actor"] = "human", fileId?: string) => {
+      const target = resolveFile(fileId);
+      if (target.demo) throw new Error("Add a local file before creating a converted output.");
+      const source = await getFileBlob(target.id, target.version);
       if (!source) throw new Error("The selected version has no local binary.");
       let output: Blob;
-      if (activeFile.kind === "docx" && format === "pdf") output = await convertDocxToPdf(source);
-      else if (activeFile.kind === "docx" && format === "docx" && options.fileIds?.length) {
+      if (target.kind === "docx" && format === "pdf") output = await convertDocxToPdf(source);
+      else if (target.kind === "docx" && format === "docx" && options.fileIds?.length) {
         const additions: Blob[] = [];
         for (const fileId of options.fileIds) {
           const file = files.find((item) => item.id === fileId);
@@ -469,8 +526,8 @@ export function Workbench() {
         }
         output = await mergeDocx([source, ...additions]);
       }
-      else if (activeFile.kind === "docx" && (format === "html" || format === "markdown" || format === "text")) output = await convertDocx(source, format);
-      else if (activeFile.kind === "pdf" && format === "pdf" && options.fileIds?.length) {
+      else if (target.kind === "docx" && (format === "html" || format === "markdown" || format === "text")) output = await convertDocx(source, format);
+      else if (target.kind === "pdf" && format === "pdf" && options.fileIds?.length) {
         const additions: Blob[] = [];
         for (const fileId of options.fileIds) {
           const file = files.find((item) => item.id === fileId);
@@ -481,31 +538,33 @@ export function Workbench() {
         }
         output = await mergePdfs([source, ...additions]);
       }
-      else if (activeFile.kind === "pdf" && format === "pdf") output = await extractPdfPages(source, options.pages);
-      else if (activeFile.kind === "table" && ["csv", "json", "jsonl", "xlsx", "parquet"].includes(format)) {
+      else if (target.kind === "pdf" && format === "pdf") output = await extractPdfPages(source, options.pages);
+      else if (target.kind === "table" && ["csv", "json", "jsonl", "xlsx", "parquet"].includes(format)) {
         const query = options.data ?? {};
-        output = await convertDataFrame(activeFile, source, format as "csv" | "json" | "jsonl" | "xlsx" | "parquet", query, await loadDataSources(query));
+        output = await convertDataFrame(target, source, format as "csv" | "json" | "jsonl" | "xlsx" | "parquet", query, await loadDataSources(query));
       }
-      else if (activeFile.kind === "image" && format === "webp") output = await transformImage(source);
-      else if (activeFile.kind === "text" && format === "docx") output = await convertTextToDocx(source, activeFile.name);
-      else if (activeFile.kind === "text" && format === "html") output = await transformText(source, "markdown-to-html");
-      else if (activeFile.kind === "text" && format === "markdown") output = await transformText(source, "html-to-markdown");
-      else if (activeFile.kind === "text" && format === "json") output = await transformText(source, "format-json");
-      else throw new Error(`Conversion from ${activeFile.kind.toUpperCase()} to ${format.toUpperCase()} is not supported.`);
+      else if (target.kind === "image" && format === "webp") output = await transformImage(source);
+      else if (target.kind === "text" && format === "docx") output = await convertTextToDocx(source, target.name);
+      else if (target.kind === "text" && format === "html") output = await transformText(source, "markdown-to-html");
+      else if (target.kind === "text" && format === "markdown") output = await transformText(source, "html-to-markdown");
+      else if (target.kind === "text" && format === "json") output = await transformText(source, "format-json");
+      else throw new Error(`Conversion from ${target.kind.toUpperCase()} to ${format.toUpperCase()} is not supported.`);
       const extension = format === "markdown" ? "md" : format === "text" ? "txt" : format;
-      const name = activeFile.kind === "pdf" && format === "pdf"
-        ? `${activeFile.name.replace(/\.pdf$/i, "")}-${options.fileIds?.length ? "merged" : "pages"}.pdf`
-        : activeFile.kind === "docx" && format === "docx"
-          ? `${activeFile.name.replace(/\.docx$/i, "")}-merged.docx`
-        : replaceExtension(activeFile.name, extension);
-      const derived = await createDerivedFile(output, name, `Created ${name} from ${activeFile.name}`, actor);
+      const name = options.outputName?.trim() || (target.kind === "pdf" && format === "pdf"
+        ? `${target.name.replace(/\.pdf$/i, "")}-${options.fileIds?.length ? "merged" : "pages"}.pdf`
+        : target.kind === "docx" && format === "docx"
+          ? `${target.name.replace(/\.docx$/i, "")}-merged.docx`
+        : replaceExtension(target.name, extension));
+      const derived = await createDerivedFile(output, name, `Created ${name} from ${target.name}`, actor);
+      const validation = options.validate ? await validateTarget(derived, actor) : undefined;
       return {
         artifact: { id: derived.id, name: derived.name, kind: derived.kind, version: derived.version, bytes: derived.size },
         operation: "convert_file",
-        next: ["inspect_file", "validate_file"],
+        validation,
+        next: options.validate ? ["render_preview"] : ["inspect_file", "validate_file"],
       };
     },
-    [activeFile, createDerivedFile, files, loadDataSources],
+    [createDerivedFile, files, loadDataSources, resolveFile, validateTarget],
   );
 
   const exportActive = useCallback(
@@ -599,24 +658,29 @@ export function Workbench() {
   );
 
   const patchActive = useCallback(
-    async (patch: DocumentPatch, actor: OperationRecord["actor"] = "agent") => {
-      if (!activeFile || !["docx", "pdf", "table"].includes(activeFile.kind))
+    async (patch: DocumentPatch, actor: OperationRecord["actor"] = "agent", fileId?: string, validate = false) => {
+      const target = resolveFile(fileId);
+      if (!["docx", "pdf", "table"].includes(target.kind))
         throw new Error("Select a DOCX, PDF, or XLSX before patching structured content.");
-      if (activeFile.demo) {
+      if (target.demo) {
         await recordOperation(
           "document_patch",
-          `Applied ${patch.action} to the demo ${activeFile.kind.toUpperCase()}`,
+          `Applied ${patch.action} to the demo ${target.kind.toUpperCase()}`,
           actor,
+          undefined,
+          undefined,
+          undefined,
+          target,
         );
         return { changes: 1, demo: true };
       }
-      const source = await getFileBlob(activeFile.id, activeFile.version);
+      const source = await getFileBlob(target.id, target.version);
       if (!source) throw new Error("The selected document version has no local binary.");
-      const result = activeFile.kind === "docx"
+      const result = target.kind === "docx"
         ? await patchDocx(source, patch)
-        : activeFile.kind === "pdf"
+        : target.kind === "pdf"
           ? await patchPdf(source, patch)
-          : await patchSpreadsheet(source, activeFile.name, patch);
+          : await patchSpreadsheet(source, target.name, patch);
       const summary = `${patch.action.replaceAll("_", " ")} updated ${result.changes} item${result.changes === 1 ? "" : "s"}`;
       const updated = await recordOperation(
         "document_patch",
@@ -625,35 +689,29 @@ export function Workbench() {
         result.blob,
         undefined,
         result.warnings,
+        target,
       );
+      const validation = validate && updated ? await validateTarget(updated, actor) : undefined;
+      if (fileId) setActiveId(target.id);
       return {
         artifact: updated ? { id: updated.id, name: updated.name, version: updated.version, bytes: updated.size } : null,
         operation: patch.action,
         changes: result.changes,
         warnings: result.warnings,
-        next: ["render_preview", "validate_file"],
+        validation,
+        next: validate ? ["render_preview"] : ["render_preview", "validate_file"],
       };
     },
-    [activeFile, recordOperation],
+    [recordOperation, resolveFile, validateTarget],
   );
 
   const validateActive = useCallback(
-    async (actor: OperationRecord["actor"] = "human") => {
-      const result = await inspectActive(actor);
-      await recordOperation(
-        "validate",
-        result.warnings.length
-          ? `Validation passed with ${result.warnings.length} compatibility warning${result.warnings.length > 1 ? "s" : ""}`
-          : "Validation passed",
-        actor,
-      );
-      return {
-        passed: true,
-        status: result.warnings.length ? "valid_with_warnings" : "valid",
-        warnings: result.warnings,
-      };
+    async (actor: OperationRecord["actor"] = "human", fileId?: string) => {
+      const target = resolveFile(fileId);
+      if (fileId) setActiveId(target.id);
+      return validateTarget(target, actor);
     },
-    [inspectActive, recordOperation],
+    [resolveFile, validateTarget],
   );
 
   const undo = useCallback(
@@ -695,14 +753,28 @@ export function Workbench() {
     [activeFile],
   );
 
-  const restoreDemo = useCallback(async () => {
+  const clearWorkspace = useCallback(async () => {
+    const clearedFiles = files.length;
+    const clearedHistory = history.length;
     await resetWorkspace();
+    setFiles([]);
+    setActiveId("");
+    setHistory([]);
+    setInspection(emptyInspection);
+    if (inputRef.current) inputRef.current.value = "";
+    setNotice("Workspace cleared");
+    return { clearedFiles, clearedHistory, selectedFileId: null };
+  }, [files.length, history.length]);
+
+  const loadSample = useCallback(async () => {
+    await resetWorkspace();
+    if (inputRef.current) inputRef.current.value = "";
     setWorkspace("research");
     setFiles(demoFiles);
     setActiveId("brief");
     setHistory(demoHistory);
     setInspection(demoInspection.docx);
-    setNotice("Research Report demo restored");
+    setNotice("Sample workspace loaded");
   }, []);
 
   const switchWorkspace = useCallback(() => {
@@ -742,10 +814,46 @@ export function Workbench() {
     [files],
   );
 
+  const renameFile = useCallback(
+    async (fileId: string | undefined, name: string, actor: OperationRecord["actor"] = "agent") => {
+      const target = resolveFile(fileId);
+      if (!name.trim()) throw new Error("name is required when renaming a file.");
+      const changes = { name: name.trim(), kind: detectFileKind(name.trim(), target.mime), mime: mimeForFileName(name.trim(), target.mime) };
+      const updated = await recordOperation("rename", `Renamed ${target.name} to ${changes.name}`, actor, undefined, changes, undefined, target);
+      if (updated) setActiveId(updated.id);
+      return updated;
+    },
+    [recordOperation, resolveFile],
+  );
+
+  const createWorkbook = useCallback(
+    async (spec: SpreadsheetWorkbookSpec, actor: OperationRecord["actor"] = "agent", validate = false) => {
+      const result = await createSpreadsheetWorkbook(spec);
+      const derived = await createDerivedFile(result.blob, result.name, `Created ${result.name} with ${spec.sheets.length} worksheets`, actor);
+      const validation = validate ? await validateTarget(derived, actor) : undefined;
+      return {
+        artifact: { id: derived.id, name: derived.name, kind: derived.kind, version: derived.version, bytes: derived.size },
+        operation: "create_workbook",
+        changes: result.changes,
+        warnings: result.warnings,
+        validation,
+        next: validate ? ["render_preview"] : ["inspect_file", "validate_file"],
+      };
+    },
+    [createDerivedFile, validateTarget],
+  );
+
   const tools = useMemo<ToolDefinition[]>(() => {
     const empty = {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    };
+    const fileTarget = {
+      type: "object",
+      properties: {
+        fileId: { type: "string", description: "Optional file ID from workspace_file(list); omitted uses the selected file." },
+      },
       additionalProperties: false,
     };
     const dataQuerySchema = {
@@ -825,67 +933,120 @@ export function Workbench() {
       },
       additionalProperties: false,
     };
+    const spreadsheetStyleSchema = {
+      type: "object",
+      properties: {
+        bold: { type: "boolean" },
+        italic: { type: "boolean" },
+        fontColor: { type: "string", description: "Hex RGB/ARGB color, e.g. #17365D." },
+        fillColor: { type: "string", description: "Solid fill hex RGB/ARGB color." },
+        numberFormat: { type: "string", description: "Excel number format, e.g. $#,##0.00 or 0.0%." },
+        horizontal: { type: "string", enum: ["left", "center", "right"] },
+        vertical: { type: "string", enum: ["top", "middle", "bottom"] },
+        wrapText: { type: "boolean" },
+      },
+      additionalProperties: false,
+    };
+    const spreadsheetCellSchema = {
+      type: "object",
+      properties: {
+        address: { type: "string", description: "A1 cell address." },
+        value: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }] },
+        formula: { type: "string", description: "Excel formula without or with a leading equals sign." },
+        result: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }], description: "Optional cached/displayed formula result." },
+        style: spreadsheetStyleSchema,
+      },
+      required: ["address"],
+      additionalProperties: false,
+    };
+    const spreadsheetSheetSchema = {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        title: { type: "string", description: "Optional styled title row." },
+        headers: { type: "array", items: { type: "string" }, description: "Header labels written on headerRow." },
+        rows: { type: "array", items: { type: "array", items: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }] } } },
+        cells: { type: "array", items: spreadsheetCellSchema },
+        titleRow: { type: "integer", minimum: 1 },
+        headerRow: { type: "integer", minimum: 1 },
+        freezeRows: { type: "integer", minimum: 0 },
+        freezeColumns: { type: "integer", minimum: 0 },
+        columnWidths: { type: "object", additionalProperties: { type: "number", minimum: 1 } },
+        currencyColumns: { type: "array", items: { type: "string" } },
+        percentageColumns: { type: "array", items: { type: "string" } },
+        statusColumn: { type: "string" },
+        statusStyles: { type: "object", additionalProperties: spreadsheetStyleSchema },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    };
     return [
       {
         name: "workspace_file",
         description:
-          "List, select, inspect history, undo, or progressively discover capabilities for files in the browser-local workspace. Use list before select and capabilities before complex work.",
+          "List, select, inspect history, undo, or discover file-specific capabilities in the browser-local workspace. Use list before select and capabilities before complex work.",
         schema: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["list", "select", "history", "undo", "capabilities"] },
-            fileId: { type: "string", description: "Required only for select; returned by action=list." },
+            action: { type: "string", enum: ["list", "select", "history", "undo", "rename", "capabilities", "clear"] },
+            fileId: { type: "string", description: "File ID returned by action=list; required for select and optional for history or capabilities." },
+            name: { type: "string", description: "New file name for action=rename." },
             category: { type: "string", description: "Optional capability category returned by a previous capabilities call." },
           },
           required: ["action"],
           additionalProperties: false,
         },
-        execute: async ({ action, fileId, category }) => {
+        execute: async ({ action, fileId, name, category }) => {
           if (action === "list") return files.map(({ id, name, kind, size, version }) => ({ id, name, kind, size, version }));
+          if (action === "clear") return clearWorkspace();
           if (action === "select") {
             if (!fileId) throw new Error("fileId is required when action is select.");
             return selectFile(String(fileId));
           }
-          if (action === "history") return history.filter((item) => item.fileId === activeFile?.id);
+          if (action === "history") return history.filter((item) => item.fileId === (fileId ?? activeFile?.id));
           if (action === "undo") return undo("agent");
-          if (action === "capabilities") return fileCapabilities(activeFile?.kind, category == null ? undefined : String(category));
+          if (action === "rename") return renameFile(fileId == null ? undefined : String(fileId), String(name ?? ""));
+          if (action === "capabilities") return fileCapabilities(fileId ? resolveFile(String(fileId)).kind : activeFile?.kind, category == null ? undefined : String(category));
           throw new Error(`Unknown workspace action: ${String(action)}`);
         },
       },
       {
         name: "inspect_file",
         description:
-          "Inspect the selected file locally and return structural facts, a safe text preview, and compatibility warnings.",
+          "Inspect a file locally by fileId, or use the selected file when omitted. Returns structural facts, a safe text preview, and compatibility warnings.",
         readOnly: true,
-        schema: empty,
-        execute: async () => inspectActive("agent"),
+        schema: fileTarget,
+        execute: async ({ fileId }) => inspectActive("agent", fileId == null ? undefined : String(fileId)),
       },
       {
         name: "extract_content",
-        description: "Extract semantic content, or run a local DuckDB DataFrame sample/profile/query on the selected dataset without creating a new version.",
+        description: "Extract semantic content by fileId, or run a local DuckDB DataFrame sample/profile/query without creating a new version.",
         readOnly: true,
         schema: {
           type: "object",
           properties: {
+            fileId: fileTarget.properties.fileId,
             limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum semantic rows, pages, or slides; defaults to 20." },
             mode: { type: "string", enum: ["semantic", "sample", "profile", "query"], description: "DataFrame modes apply only to table files." },
             data: dataQuerySchema,
           },
           additionalProperties: false,
         },
-        execute: async ({ limit, mode, data }) => {
+        execute: async ({ fileId, limit, mode, data }) => {
           const requestedMode = mode == null ? "semantic" : String(mode);
-          if (requestedMode === "semantic") return extractActive(limit == null ? 20 : Number(limit), "agent");
-          return analyzeActive(requestedMode as "sample" | "profile" | "query", parseDataQuery(data), "agent");
+          const targetId = fileId == null ? undefined : String(fileId);
+          if (requestedMode === "semantic") return extractActive(limit == null ? 20 : Number(limit), "agent", targetId);
+          return analyzeActive(requestedMode as "sample" | "profile" | "query", parseDataQuery(data), "agent", targetId);
         },
       },
       {
         name: "patch_document",
-        description: "Patch selected DOCX, PDF, or XLSX content as a new version using format-aware libraries. Discover the relevant capability category first.",
+        description: "Patch DOCX, PDF, or XLSX content as a new version using format-aware libraries. Pass fileId directly, batch related edits, and use validate:true when verification is required.",
         schema: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["replace", "redact", "fill_template", "set_table_cell", "append", "prepend", "set_properties", "rotate_pages", "delete_pages", "reorder_pages", "watermark", "fill_form", "set_cells"] },
+            fileId: fileTarget.properties.fileId,
+            action: { type: "string", enum: ["replace", "redact", "fill_template", "set_table_cell", "set_table_cells", "append", "prepend", "insert_paragraphs", "delete_paragraphs", "set_paragraph_style", "remove_comments", "set_properties", "rotate_pages", "delete_pages", "reorder_pages", "watermark", "fill_form", "set_cells", "create_workbook"] },
             find: { type: "string", minLength: 1, description: "Exact text for replace or redact." },
             replacement: { type: "string", description: "Replacement text for replace." },
             text: { type: "string", description: "Text for append, prepend, watermark, or DOCX table cell content." },
@@ -895,15 +1056,60 @@ export function Workbench() {
               properties: { heading: { type: "string" }, paragraph: { type: "integer", minimum: 1 } },
               additionalProperties: false,
             },
+            paragraph: { type: "integer", minimum: 1, description: "1-based DOCX paragraph target for structural operations." },
+            anchor: { type: "string", description: "Exact DOCX paragraph text used as a structural anchor." },
+            position: { type: "string", enum: ["before", "after"], description: "Insert relative to paragraph or anchor; defaults to after." },
+            style: { type: "string", description: "Word paragraph style ID, e.g. Heading1 or Normal." },
+            paragraphs: {
+              type: "array",
+              description: "Batch structural DOCX paragraph insertions. Each item needs text and paragraph or anchor.",
+              items: {
+                type: "object",
+                properties: {
+                  text: { type: "string" },
+                  style: { type: "string" },
+                  paragraph: { type: "integer", minimum: 1 },
+                  anchor: { type: "string" },
+                  position: { type: "string", enum: ["before", "after"] },
+                },
+                required: ["text"],
+                additionalProperties: false,
+              },
+            },
+            paragraphTargets: {
+              type: "array",
+              description: "DOCX paragraph targets for deletion or style updates; use paragraph index or exact anchor text.",
+              items: {
+                type: "object",
+                properties: { paragraph: { type: "integer", minimum: 1 }, anchor: { type: "string" } },
+                additionalProperties: false,
+              },
+            },
             table: { type: "integer", minimum: 1, description: "1-based DOCX table number." },
             row: { type: "integer", minimum: 1, description: "1-based DOCX table row." },
             column: { type: "integer", minimum: 1, description: "1-based DOCX table column." },
+            tableCells: {
+              type: "array",
+              description: "Batch DOCX table updates. May accompany fill_template so placeholders and cells update in one version.",
+              items: {
+                type: "object",
+                properties: {
+                  table: { type: "integer", minimum: 1 },
+                  row: { type: "integer", minimum: 1 },
+                  column: { type: "integer", minimum: 1 },
+                  text: { type: "string" },
+                },
+                required: ["table", "row", "column", "text"],
+                additionalProperties: false,
+              },
+            },
             pages: { type: "array", items: { type: "integer", minimum: 1 }, description: "Optional 1-based PDF pages; omitted means all pages." },
             order: { type: "array", items: { type: "integer", minimum: 1 }, description: "Complete 1-based page order for reorder_pages." },
             degrees: { type: "integer", enum: [90, 180, 270, -90] },
             opacity: { type: "number", minimum: 0.05, maximum: 1 },
             title: { type: "string" },
             subject: { type: "string" },
+            author: { type: "string", description: "PDF author metadata for set_properties." },
             keywords: { type: "string", description: "Comma-separated keywords." },
             values: { type: "object", additionalProperties: { type: "string" }, description: "For fill_template, maps placeholder names to replacement text; e.g. { client: 'Acme' } fills {{client}}." },
             formValues: {
@@ -912,6 +1118,7 @@ export function Workbench() {
               additionalProperties: { anyOf: [{ type: "string" }, { type: "boolean" }, { type: "array", items: { type: "string" } }] },
             },
             flatten: { type: "boolean", description: "Flatten PDF form fields after filling." },
+            validate: { type: "boolean", description: "Validate the new version in the same call and return structural facts and warnings." },
             sheet: { type: "string", description: "Optional XLSX worksheet name for set_cells." },
             cells: {
               type: "array",
@@ -922,16 +1129,35 @@ export function Workbench() {
                   address: { type: "string" },
                   value: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }] },
                   formula: { type: "string" },
+                  result: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }] },
+                  style: spreadsheetStyleSchema,
                 },
                 required: ["address"],
                 additionalProperties: false,
               },
             },
+            sheetAction: { type: "string", enum: ["create", "rename", "delete", "configure"], description: "XLSX worksheet lifecycle action." },
+            newSheetName: { type: "string", description: "New worksheet name for sheetAction=create or rename." },
+            freezeRows: { type: "integer", minimum: 0, description: "Number of top worksheet rows to freeze." },
+            freezeColumns: { type: "integer", minimum: 0, description: "Number of left worksheet columns to freeze." },
+            columnWidths: { type: "object", additionalProperties: { type: "number", minimum: 1 }, description: "XLSX column widths keyed by A1 column letters or number." },
+            workbook: {
+              type: "object",
+              description: "Create a presentation-ready XLSX workbook. Use action=create_workbook; rows/cells are explicit local values.",
+              properties: {
+                name: { type: "string" },
+                sheets: { type: "array", minItems: 1, items: spreadsheetSheetSchema },
+              },
+              required: ["name", "sheets"],
+              additionalProperties: false,
+            },
           },
           required: ["action"],
           additionalProperties: false,
         },
-        execute: async (args) => patchActive({
+        execute: async (args) => {
+          if (args.action === "create_workbook") return createWorkbook(parseSpreadsheetWorkbook(args.workbook), "agent", Boolean(args.validate));
+          return patchActive({
           action: String(args.action) as DocumentPatch["action"],
           find: args.find == null ? undefined : String(args.find),
           replacement: args.replacement == null ? undefined : String(args.replacement),
@@ -940,15 +1166,38 @@ export function Workbench() {
             heading: (args.scope as Record<string, unknown>).heading == null ? undefined : String((args.scope as Record<string, unknown>).heading),
             paragraph: (args.scope as Record<string, unknown>).paragraph == null ? undefined : Number((args.scope as Record<string, unknown>).paragraph),
           } : undefined,
+          paragraph: args.paragraph == null ? undefined : Number(args.paragraph),
+          anchor: args.anchor == null ? undefined : String(args.anchor),
+          position: args.position == null ? undefined : String(args.position) as DocumentPatch["position"],
+          style: args.style == null ? undefined : String(args.style),
+          paragraphs: Array.isArray(args.paragraphs) ? args.paragraphs.map((item) => {
+            const entry = item as Record<string, unknown>;
+            return {
+              text: String(entry.text ?? ""),
+              style: entry.style == null ? undefined : String(entry.style),
+              paragraph: entry.paragraph == null ? undefined : Number(entry.paragraph),
+              anchor: entry.anchor == null ? undefined : String(entry.anchor),
+              position: entry.position == null ? undefined : String(entry.position) as "before" | "after",
+            };
+          }) : undefined,
+          paragraphTargets: Array.isArray(args.paragraphTargets) ? args.paragraphTargets.map((item) => {
+            const entry = item as Record<string, unknown>;
+            return { paragraph: entry.paragraph == null ? undefined : Number(entry.paragraph), anchor: entry.anchor == null ? undefined : String(entry.anchor) };
+          }) : undefined,
           table: args.table == null ? undefined : Number(args.table),
           row: args.row == null ? undefined : Number(args.row),
           column: args.column == null ? undefined : Number(args.column),
+          tableCells: Array.isArray(args.tableCells) ? args.tableCells.map((item) => {
+            const cell = item as Record<string, unknown>;
+            return { table: Number(cell.table), row: Number(cell.row), column: Number(cell.column), text: String(cell.text) };
+          }) : undefined,
           pages: Array.isArray(args.pages) ? args.pages.map(Number) : undefined,
           order: Array.isArray(args.order) ? args.order.map(Number) : undefined,
           degrees: args.degrees == null ? undefined : Number(args.degrees),
           opacity: args.opacity == null ? undefined : Number(args.opacity),
           title: args.title == null ? undefined : String(args.title),
           subject: args.subject == null ? undefined : String(args.subject),
+          author: args.author == null ? undefined : String(args.author),
           keywords: args.keywords == null ? undefined : String(args.keywords),
           values: args.values && typeof args.values === "object" && !Array.isArray(args.values)
             ? Object.fromEntries(Object.entries(args.values as Record<string, unknown>).map(([key, value]) => [key, String(value)]))
@@ -964,9 +1213,18 @@ export function Workbench() {
               address: String(cell.address),
               value: cell.value == null ? null : typeof cell.value === "number" || typeof cell.value === "boolean" ? cell.value : String(cell.value),
               formula: cell.formula == null ? undefined : String(cell.formula),
+              result: cell.result === undefined ? undefined : typeof cell.result === "number" || typeof cell.result === "boolean" ? cell.result : cell.result === null ? null : String(cell.result),
+              style: cell.style && typeof cell.style === "object" && !Array.isArray(cell.style) ? parseSpreadsheetCellStyle(cell.style as Record<string, unknown>) : undefined,
             };
           }) : undefined,
-        }),
+          sheetAction: args.sheetAction == null ? undefined : String(args.sheetAction) as DocumentPatch["sheetAction"],
+          newSheetName: args.newSheetName == null ? undefined : String(args.newSheetName),
+          freezeRows: args.freezeRows == null ? undefined : Number(args.freezeRows),
+          freezeColumns: args.freezeColumns == null ? undefined : Number(args.freezeColumns),
+          columnWidths: args.columnWidths && typeof args.columnWidths === "object" && !Array.isArray(args.columnWidths) ? Object.fromEntries(Object.entries(args.columnWidths as Record<string, unknown>).map(([key, value]) => [key, Number(value)])) : undefined,
+          workbook: args.workbook as DocumentPatch["workbook"],
+        }, "agent", args.fileId == null ? undefined : String(args.fileId), Boolean(args.validate));
+        },
       },
       {
         name: "format_document",
@@ -974,6 +1232,7 @@ export function Workbench() {
         schema: {
           type: "object",
           properties: {
+            fileId: fileTarget.properties.fileId,
             preset: { type: "string", enum: ["research", "academic", "business"] },
             pageSize: { type: "string", enum: ["A4", "letter"] },
             orientation: { type: "string", enum: ["portrait", "landscape"] },
@@ -994,37 +1253,43 @@ export function Workbench() {
             headerText: { type: "string" },
             footerText: { type: "string" },
             pageNumbers: { type: "boolean" },
+            validate: { type: "boolean", description: "Validate the formatted version in the same call." },
           },
           additionalProperties: false,
         },
-        execute: async (args) => formatActive(parseDocumentFormat(args), "agent"),
+        execute: async (args) => formatActive(parseDocumentFormat(args), "agent", args.fileId == null ? undefined : String(args.fileId), Boolean(args.validate)),
       },
       {
         name: "convert_file",
-        description: "Create a derived local file. For datasets, applies an optional declarative DataFrame pipeline and exports CSV, JSON, JSONL, XLSX, or Parquet without Python. Also supports document/PDF/image conversions.",
+        description: "Create a derived local file from fileId. For datasets, applies an optional declarative DataFrame pipeline and exports CSV, JSON, JSONL, XLSX, or Parquet without Python. Also supports document/PDF/image conversions and inline validation.",
         schema: {
           type: "object",
           properties: {
+            fileId: fileTarget.properties.fileId,
             format: { type: "string", enum: ["pdf", "docx", "csv", "json", "jsonl", "xlsx", "parquet", "webp", "html", "markdown", "text"] },
             pages: { type: "array", items: { type: "integer", minimum: 1 }, description: "For PDF→PDF, optional 1-based pages to extract." },
             fileIds: { type: "array", items: { type: "string" }, description: "For PDF→PDF or DOCX→DOCX, file IDs to append in order." },
+            outputName: { type: "string", description: "Optional exact name for the derived output (save-as)." },
             data: dataQuerySchema,
+            validate: { type: "boolean", description: "Validate the derived artifact in the same call." },
           },
           required: ["format"],
           additionalProperties: false,
         },
-        execute: async ({ format, pages, fileIds, data }) => convertActive(String(format), {
+        execute: async ({ fileId, format, pages, fileIds, data, validate, outputName }) => convertActive(String(format), {
           pages: Array.isArray(pages) ? pages.map(Number) : undefined,
           fileIds: Array.isArray(fileIds) ? fileIds.map(String) : undefined,
           data: parseDataQuery(data),
-        }, "agent"),
+          validate: Boolean(validate),
+          outputName: outputName == null ? undefined : String(outputName),
+        }, "agent", fileId == null ? undefined : String(fileId)),
       },
       {
         name: "validate_file",
-        description: "Validate the selected file's locally parsable structure and return explicit compatibility warnings.",
+        description: "Validate a file's locally parsable structure by fileId, or use the selected file when omitted. Returns structural facts and explicit compatibility warnings.",
         readOnly: true,
-        schema: empty,
-        execute: async () => validateActive("agent"),
+        schema: fileTarget,
+        execute: async ({ fileId }) => validateActive("agent", fileId == null ? undefined : String(fileId)),
       },
       {
         name: "render_preview",
@@ -1054,6 +1319,7 @@ export function Workbench() {
     activeFile,
     analyzeActive,
     convertActive,
+    createWorkbook,
     extractActive,
     files,
     formatActive,
@@ -1061,6 +1327,9 @@ export function Workbench() {
     inspectActive,
     inspection,
     patchActive,
+    renameFile,
+    resolveFile,
+    clearWorkspace,
     selectFile,
     undo,
     validateActive,
@@ -1096,6 +1365,17 @@ export function Workbench() {
     try {
       setBusy(true);
       await convertActive(format, { pages }, "human");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runPdfMerge = async (fileIds: string[], outputName?: string) => {
+    try {
+      setBusy(true);
+      await convertActive("pdf", { fileIds, outputName, validate: true }, "human");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1168,7 +1448,7 @@ export function Workbench() {
         <div>
           <span className="eyebrow">WORKSPACE</span>
           <button className="workspace-name" type="button" onClick={switchWorkspace}>
-            {workspace === "research" ? "Research Report" : "Operations Pack"}{" "}
+            {isQuickWorkspace ? "Quick workspace" : workspace === "research" ? "Research Report" : "Operations Pack"}{" "}
             <ChevronDown size={14} />
           </button>
         </div>
@@ -1176,9 +1456,18 @@ export function Workbench() {
           <button
             className="secondary-button"
             type="button"
-            onClick={restoreDemo}
+            onClick={() => clearWorkspace().catch((error) => setNotice(error instanceof Error ? error.message : String(error)))}
+            disabled={busy || files.length === 0}
           >
-            <RotateCcw size={15} /> Reset demo
+            <Trash2 size={15} /> Clear workspace
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={loadSample}
+            disabled={busy}
+          >
+            <RotateCcw size={15} /> Load sample workspace
           </button>
           <button
             className="primary-button"
@@ -1275,6 +1564,7 @@ export function Workbench() {
               );
             })}
           </div>
+          {!files.length ? <p className="empty-files">No task files yet. Drop one above to begin.</p> : null}
           <div className="local-note">
             <ShieldCheck size={15} />
             <span>
@@ -1325,8 +1615,7 @@ export function Workbench() {
               {busy ? "Working locally…" : "Preview synced"}
             </span>
             <span>
-              {activeFile?.kind.toUpperCase()} · v{activeFile?.version ?? 0} ·
-              100%
+              {activeFile ? `${activeFile.kind.toUpperCase()} · v${activeFile.version} · 100%` : "EMPTY WORKSPACE"}
             </span>
           </div>
         </section>
@@ -1353,6 +1642,7 @@ export function Workbench() {
                 </div>
                 <Bot size={18} />
               </div>
+              {activeFile ? <>
               <div className="health-card">
                 <span className="health-score">
                   {inspection.warnings.length ? "B" : "A"}
@@ -1404,6 +1694,8 @@ export function Workbench() {
                   onPageOrder={setPageOrder}
                   onPatch={runDocumentPatch}
                   onConvert={runDocumentConvert}
+                  pdfMergeFiles={files.filter((file) => file.kind === "pdf" && file.id !== activeFile.id)}
+                  onMerge={runPdfMerge}
                   onFormat={runDocumentFormat}
                 />
               ) : null}
@@ -1420,6 +1712,11 @@ export function Workbench() {
                   </p>
                 ))}
               </div>
+              </> : <div className="empty-tool-state">
+                <Sparkles size={18} />
+                <strong>Tools appear when a file is added</strong>
+                <small>Drop a DOCX, PDF, spreadsheet, text file, image, presentation, or media file to start a temporary task.</small>
+              </div>}
             </div>
             <div className="inspector-section history-section">
               <div className="section-title">
@@ -1521,6 +1818,8 @@ function DocumentLab({
   onPageOrder,
   onPatch,
   onConvert,
+  pdfMergeFiles,
+  onMerge,
   onFormat,
 }: {
   kind: "docx" | "pdf";
@@ -1537,12 +1836,16 @@ function DocumentLab({
   onPageOrder: (value: string) => void;
   onPatch: (patch: DocumentPatch) => void;
   onConvert: (format: string, pages?: number[]) => void;
+  pdfMergeFiles?: WorkspaceFile[];
+  onMerge?: (fileIds: string[], outputName?: string) => void;
   onFormat: (preset: DocumentPreset) => void;
 }) {
   const pages = parseNumberList(pageText);
   const order = parseNumberList(pageOrder);
   const pagesInvalid = Boolean(pageText.trim()) && !validPageList(pages);
   const orderInvalid = Boolean(pageOrder.trim()) && !validPageList(order);
+  const [mergeFileId, setMergeFileId] = useState("");
+  const [mergeOutputName, setMergeOutputName] = useState("merged-packet.pdf");
   return (
     <details className="document-lab">
       <summary>
@@ -1567,6 +1870,7 @@ function DocumentLab({
             <div className="lab-button-row">
               <button type="button" disabled={busy || !findText} onClick={() => onPatch({ action: "replace", find: findText, replacement: replacementText })}>Replace</button>
               <button type="button" disabled={busy || !findText} onClick={() => onPatch({ action: "redact", find: findText })}>Redact</button>
+              <button type="button" disabled={busy} onClick={() => onPatch({ action: "remove_comments" })}>Remove comments</button>
             </div>
           </section>
           <section>
@@ -1606,6 +1910,17 @@ function DocumentLab({
             {orderInvalid ? <small className="field-error" role="alert">Use positive page numbers separated by commas.</small> : null}
             <button type="button" disabled={busy || orderInvalid || !order?.length} onClick={() => onPatch({ action: "reorder_pages", order })}>Apply order</button>
           </section>
+          {onMerge ? <section>
+            <strong>Append a PDF</strong>
+            <label>Source PDF
+              <select value={mergeFileId} onChange={(event) => setMergeFileId(event.target.value)}>
+                <option value="">Choose a local PDF</option>
+                {(pdfMergeFiles ?? []).map((file) => <option key={file.id} value={file.id}>{file.name}</option>)}
+              </select>
+            </label>
+            <label>Output filename<input value={mergeOutputName} onChange={(event) => setMergeOutputName(event.target.value)} /></label>
+            <button type="button" disabled={busy || !mergeFileId || !mergeOutputName.trim()} onClick={() => onMerge([mergeFileId], mergeOutputName.trim())}>Merge PDFs</button>
+          </section> : null}
           <section>
             <strong>Watermark</strong>
             <label>Watermark text<input placeholder="DRAFT" value={documentText} onChange={(event) => onDocumentText(event.target.value)} /></label>
@@ -1626,8 +1941,9 @@ function Preview({
   inspection: Inspection;
   workspace: "research" | "operations";
 }) {
-  if (!file || file.kind === "docx")
-    return file && !file.demo ? <RealFilePreview file={file} inspection={inspection} /> : <DocumentPreview workspace={workspace} />;
+  if (!file) return <EmptyPreview />;
+  if (file.kind === "docx")
+    return !file.demo ? <RealFilePreview file={file} inspection={inspection} /> : <DocumentPreview workspace={workspace} />;
   if (!file.demo) return <RealFilePreview file={file} inspection={inspection} />;
   if (file.kind === "table")
     return (
@@ -1747,6 +2063,22 @@ function Preview({
   );
 }
 
+function EmptyPreview() {
+  return (
+    <article className="empty-preview" aria-label="Empty workspace">
+      <div className="empty-preview-mark"><Sparkles size={24} /></div>
+      <span className="artifact-kicker">TEMPORARY LOCAL WORKSPACE</span>
+      <h1>Open. Drop. Ask. Clear.</h1>
+      <p>Start a small file task without installing a task-specific toolchain. Your files stay in this browser until you clear the workspace.</p>
+      <div className="empty-preview-steps">
+        <span><strong>1</strong>Drop a file</span>
+        <span><strong>2</strong>Ask your agent</span>
+        <span><strong>3</strong>Download and clear</span>
+      </div>
+    </article>
+  );
+}
+
 function RealFilePreview({ file, inspection }: { file: WorkspaceFile; inspection: Inspection }) {
   const sourceKey = `${file.id}:${file.version}`;
   const [source, setSource] = useState<{
@@ -1795,12 +2127,7 @@ function RealFilePreview({ file, inspection }: { file: WorkspaceFile; inspection
 
   if (file.kind === "pdf") {
     return (
-      <article className="binary-preview pdf-live-preview" aria-label="Live local PDF preview">
-        <BinaryPreviewHeader file={file} label="PDF · BROWSER RENDER" />
-        {previewError ? <p className="preview-error">{previewError}</p> : objectUrl ? (
-          <iframe title={`${file.name} PDF preview`} src={`${objectUrl}#toolbar=0&navpanes=0&view=FitH`} />
-        ) : <p className="preview-loading">Loading the local PDF…</p>}
-      </article>
+      <PdfCanvasPreview file={file} blob={blob} error={previewError} objectUrl={objectUrl} />
     );
   }
 
@@ -1841,6 +2168,90 @@ function RealFilePreview({ file, inspection }: { file: WorkspaceFile; inspection
         ))}
       </div>
       <pre>{inspection.preview ?? "Choose Inspect or Extract to build a local preview."}</pre>
+    </article>
+  );
+}
+
+function PdfCanvasPreview({
+  file,
+  blob,
+  error,
+  objectUrl,
+}: {
+  file: WorkspaceFile;
+  blob?: Blob;
+  error?: string;
+  objectUrl?: string;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const renderKey = `${file.id}:${file.version}`;
+  const [renderState, setRenderState] = useState<{ key: string; error?: string }>();
+  const currentRenderState = renderState?.key === renderKey ? renderState : undefined;
+  const canvasUnavailable = typeof window !== "undefined" && typeof window.CanvasRenderingContext2D === "undefined";
+  const renderError = currentRenderState?.error ?? (canvasUnavailable ? "This browser cannot render PDF pages to a local canvas." : undefined);
+  const rendering = Boolean(!error && !canvasUnavailable && blob && !currentRenderState);
+
+  useEffect(() => {
+    let active = true;
+    const container = containerRef.current;
+    if (!blob || !container) return;
+    container.replaceChildren();
+    if (canvasUnavailable) return;
+    let destroyLoadingTask: (() => Promise<void>) | undefined;
+    import("pdfjs-dist/legacy/build/pdf.mjs")
+      .then(async (pdfjs) => {
+        pdfjs.GlobalWorkerOptions.workerSrc = (await import("pdfjs-dist/build/pdf.worker.min.mjs?url")).default;
+        const loadingTask = pdfjs.getDocument({
+          data: new Uint8Array(await blob.arrayBuffer()),
+          useWorkerFetch: false,
+          isOffscreenCanvasSupported: false,
+          isImageDecoderSupported: false,
+          verbosity: 0,
+        });
+        destroyLoadingTask = () => loadingTask.destroy();
+        const document = await loadingTask.promise;
+        const pageCount = Math.min(document.numPages, 6);
+        for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+          const page = await document.getPage(pageNumber);
+          const viewport = page.getViewport({ scale: 1.05 });
+          const sheet = window.document.createElement("div");
+          sheet.className = "pdf-canvas-sheet";
+          const label = window.document.createElement("span");
+          label.textContent = `PAGE ${pageNumber} / ${document.numPages}`;
+          label.className = "pdf-canvas-label";
+          const canvas = window.document.createElement("canvas");
+          canvas.className = "pdf-canvas-page";
+          canvas.width = Math.ceil(viewport.width);
+          canvas.height = Math.ceil(viewport.height);
+          canvas.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
+          sheet.appendChild(label);
+          sheet.appendChild(canvas);
+          container.appendChild(sheet);
+          await page.render({ canvas, canvasContext: canvas.getContext("2d")!, viewport }).promise;
+          page.cleanup();
+        }
+        await loadingTask.destroy();
+        if (active) setRenderState({ key: renderKey });
+      })
+      .catch((nextError) => {
+        if (destroyLoadingTask) void destroyLoadingTask();
+        if (active) setRenderState({ key: renderKey, error: nextError instanceof Error ? nextError.message : String(nextError) });
+      });
+    return () => {
+      active = false;
+      if (destroyLoadingTask) void destroyLoadingTask();
+      container.replaceChildren();
+    };
+  }, [blob, canvasUnavailable, renderKey]);
+
+  return (
+    <article className="binary-preview pdf-live-preview" aria-label="Live local PDF preview">
+      <BinaryPreviewHeader file={file} label="PDF · BROWSER RENDER" />
+      {error || renderError ? <p className="preview-error">{error ?? renderError}</p> : null}
+      {rendering ? <p className="preview-loading">Rendering PDF pages locally…</p> : null}
+      {!error && !renderError && !blob ? <p className="preview-loading">Loading the local PDF…</p> : null}
+      <div ref={containerRef} className="pdf-canvas-root" />
+      {renderError && objectUrl ? <iframe title={`${file.name} PDF fallback`} src={`${objectUrl}#toolbar=0&navpanes=0&view=FitH`} /> : null}
     </article>
   );
 }
@@ -2071,17 +2482,83 @@ function parseDocumentFormat(source: Record<string, unknown>): DocumentFormatOpt
   };
 }
 
+function parseSpreadsheetCellStyle(source: Record<string, unknown>) {
+  return {
+    bold: source.bold == null ? undefined : Boolean(source.bold),
+    italic: source.italic == null ? undefined : Boolean(source.italic),
+    fontColor: source.fontColor == null ? undefined : String(source.fontColor),
+    fillColor: source.fillColor == null ? undefined : String(source.fillColor),
+    numberFormat: source.numberFormat == null ? undefined : String(source.numberFormat),
+    horizontal: source.horizontal == null ? undefined : String(source.horizontal) as "left" | "center" | "right",
+    vertical: source.vertical == null ? undefined : String(source.vertical) as "top" | "middle" | "bottom",
+    wrapText: source.wrapText == null ? undefined : Boolean(source.wrapText),
+  };
+}
+
+function parseSpreadsheetWorkbook(value: unknown): SpreadsheetWorkbookSpec {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("workbook is required for create_workbook.");
+  const source = value as Record<string, unknown>;
+  if (!Array.isArray(source.sheets)) throw new Error("workbook.sheets is required for create_workbook.");
+  return {
+    name: String(source.name ?? ""),
+    sheets: source.sheets.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Each workbook sheet must be an object.");
+      const sheet = item as Record<string, unknown>;
+      const parseRows = (rows: unknown) => Array.isArray(rows)
+        ? rows.map((row) => Array.isArray(row) ? row.map((cell) => normalizeSpreadsheetValue(cell)) : (() => { throw new Error("Worksheet rows must be arrays."); })())
+        : undefined;
+      const parseCells = (cells: unknown) => Array.isArray(cells)
+        ? cells.map((item) => {
+            if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Worksheet cells must be objects.");
+            const cell = item as Record<string, unknown>;
+            return {
+              address: String(cell.address ?? ""),
+              value: cell.value == null ? null : normalizeSpreadsheetValue(cell.value),
+              formula: cell.formula == null ? undefined : String(cell.formula),
+              result: cell.result === undefined ? undefined : normalizeSpreadsheetValue(cell.result),
+              style: cell.style && typeof cell.style === "object" && !Array.isArray(cell.style) ? parseSpreadsheetCellStyle(cell.style as Record<string, unknown>) : undefined,
+            };
+          })
+        : undefined;
+      return {
+        name: String(sheet.name ?? ""),
+        title: sheet.title == null ? undefined : String(sheet.title),
+        headers: Array.isArray(sheet.headers) ? sheet.headers.map(String) : undefined,
+        rows: parseRows(sheet.rows),
+        cells: parseCells(sheet.cells),
+        titleRow: sheet.titleRow == null ? undefined : Number(sheet.titleRow),
+        headerRow: sheet.headerRow == null ? undefined : Number(sheet.headerRow),
+        freezeRows: sheet.freezeRows == null ? undefined : Number(sheet.freezeRows),
+        freezeColumns: sheet.freezeColumns == null ? undefined : Number(sheet.freezeColumns),
+        columnWidths: sheet.columnWidths && typeof sheet.columnWidths === "object" && !Array.isArray(sheet.columnWidths) ? Object.fromEntries(Object.entries(sheet.columnWidths as Record<string, unknown>).map(([key, width]) => [key, Number(width)])) : undefined,
+        currencyColumns: Array.isArray(sheet.currencyColumns) ? sheet.currencyColumns.map(String) : undefined,
+        percentageColumns: Array.isArray(sheet.percentageColumns) ? sheet.percentageColumns.map(String) : undefined,
+        statusColumn: sheet.statusColumn == null ? undefined : String(sheet.statusColumn),
+        statusStyles: sheet.statusStyles && typeof sheet.statusStyles === "object" && !Array.isArray(sheet.statusStyles)
+          ? Object.fromEntries(Object.entries(sheet.statusStyles as Record<string, unknown>).map(([key, style]) => [key, style && typeof style === "object" && !Array.isArray(style) ? parseSpreadsheetCellStyle(style as Record<string, unknown>) : {}]))
+          : undefined,
+      };
+    }),
+  };
+}
+
+function normalizeSpreadsheetValue(value: unknown): string | number | boolean | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  throw new Error("Spreadsheet values must be strings, numbers, booleans, or null.");
+}
+
 function fileCapabilities(kind?: WorkspaceFile["kind"], category?: string) {
   const index = {
     docx: ["document_structure", "document_patch", "document_format", "document_convert", "preview_validation"],
     pdf: ["pdf_structure", "pdf_pages", "pdf_merge", "pdf_watermark", "pdf_forms", "preview_validation"],
-    table: ["dataframe_profile", "dataframe_query", "dataframe_combine", "dataframe_export", "spreadsheet_patch", "preview_validation"],
+    table: ["dataframe_profile", "dataframe_query", "dataframe_combine", "dataframe_export", "spreadsheet_patch", "spreadsheet_workbook", "preview_validation"],
     image: ["image_transform", "preview_validation"],
     text: ["structured_text", "document_convert", "preview_validation"],
     pptx: ["presentation_extract", "preview_validation"],
     media: ["media_probe", "preview_validation"],
   } as const;
-  if (!kind) return { workflow: "workspace_file(list → select → capabilities)", supportedKinds: Object.keys(index) };
+  if (!kind) return { workflow: "workspace_file(list) → pass fileId directly → inspect → mutate with validate:true", supportedKinds: Object.keys(index) };
   if (!category) return { kind, categories: index[kind], next: "Call capabilities again with one category for its compact operation guide." };
   const details: Record<string, unknown> = {
     dataframe_profile: {
@@ -2105,16 +2582,17 @@ function fileCapabilities(kind?: WorkspaceFile["kind"], category?: string) {
       note: "Pass the same optional data pipeline to materialize only the computed result.",
     },
     document_structure: { tool: "inspect_file / extract_content", returns: ["paragraphs", "headings", "tables", "headers/footers", "images", "comments", "footnotes", "tracked changes", "compatibility warnings"] },
-    spreadsheet_patch: { tool: "patch_document", action: "set_cells", operations: ["write scalar values", "write formulas", "target an XLSX worksheet by name"], note: "Cell addresses use A1 notation and create a new workbook version." },
-    document_patch: { tool: "patch_document", operations: ["replace across runs", "scope replace/fill by heading or paragraph", "fill {{template}} fields", "set a DOCX table cell", "redact", "append/prepend", "metadata"] },
+    spreadsheet_patch: { tool: "patch_document", action: "set_cells", operations: ["write scalar values", "write formulas", "target an XLSX worksheet by name", "create/rename/delete/configure worksheets", "set frozen rows/columns and column widths"], note: "Cell addresses use A1 notation and create a new workbook version. Use sheetAction with fileId for worksheet lifecycle changes." },
+    spreadsheet_workbook: { tool: "patch_document", action: "create_workbook", operations: ["create multiple worksheets in explicit order", "write title, headers, rows, or A1 cells", "currency/percentage formats", "status fills", "freeze panes", "column widths"], note: "Provide workbook.name and workbook.sheets; each sheet accepts title, headers/rows or cells plus presentation settings. Add validate:true for an inline structural check." },
+    document_patch: { tool: "patch_document", operations: ["replace across runs", "scope replace/fill by heading or paragraph", "fill {{template}} fields", "batch DOCX table cells", "insert/delete/style paragraphs by index or exact anchor", "remove comments", "redact", "append/prepend", "metadata"], note: "Use insert_paragraphs for semantic DOCX insertion, paragraphTargets for deletion/style, remove_comments to clean package parts, and validate:true to return validation in the same call." },
     document_format: { tool: "format_document", controls: ["research/academic/business preset", "A4/Letter", "portrait/landscape", "millimeter margins", "font/size", "line and paragraph spacing", "alignment", "header/footer", "page numbers"] },
     document_convert: { tool: "convert_file", formats: ["docx", "pdf", "html", "markdown", "text"] },
     pdf_structure: { tool: "inspect_file / extract_content", returns: ["pages", "sizes", "rotation", "form field names/types", "metadata", "encryption", "PDF.js text layer by page", "pages without a text layer"] },
     pdf_pages: { tool: "patch_document / convert_file", operations: ["rotate", "delete", "reorder", "extract"] },
-    pdf_merge: { tool: "convert_file", note: "Select a PDF and pass additional PDF fileIds in order." },
+    pdf_merge: { tool: "convert_file", note: "Pass the base PDF as fileId and additional PDF fileIds in order; validate:true validates the merged artifact in the same call." },
     pdf_watermark: { tool: "patch_document", action: "watermark" },
     pdf_forms: { tool: "patch_document", action: "fill_form", operations: ["fill text", "toggle checkbox", "select dropdown/radio/options", "optionally flatten fields"], note: "Call inspect_file first to obtain exact field names and types." },
-    preview_validation: { tools: ["render_preview", "validate_file"], note: "Both are read-only; validation separates parse validity from compatibility warnings." },
+    preview_validation: { tools: ["render_preview", "validate_file"], note: "Pass fileId directly to validate_file; render_preview follows the currently selected file. Mutations and conversions also accept validate:true." },
   };
   const detail = details[category];
   if (!detail || !index[kind].includes(category as never)) throw new Error(`${category} is not a capability category for ${kind}.`);
@@ -2135,6 +2613,22 @@ function nameForMime(name: string, mime: string) {
               ? "json"
               : undefined;
   return extension ? replaceExtension(name, extension) : name;
+}
+
+function mimeForFileName(name: string, fallback: string) {
+  const extension = name.split('.').pop()?.toLowerCase();
+  return {
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    pdf: 'application/pdf',
+    csv: 'text/csv',
+    json: 'application/json',
+    jsonl: 'application/x-ndjson',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    parquet: 'application/vnd.apache.parquet',
+    txt: 'text/plain',
+    md: 'text/markdown',
+    html: 'text/html',
+  }[extension ?? ''] ?? fallback;
 }
 
 function parseNumberList(value: string) {

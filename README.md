@@ -1,6 +1,6 @@
 # Agent File Workbench
 
-Agent File Workbench is a local-first professional file runtime for browser agents. It exposes DataFrame, spreadsheet, DOCX, PDF, image, text, presentation, and media libraries through eight stable WebMCP tools instead of making an agent install task dependencies, write glue code, or scrape controls.
+Agent File Workbench is a local-first professional file runtime for browser agents. It exposes DataFrame, spreadsheet, DOCX, PDF, image, text, presentation, and media libraries through eight stable WebMCP tools instead of making an agent install task-specific dependencies, write glue code, or scrape controls for every one-off job.
 
 ## Why it exists
 
@@ -25,13 +25,14 @@ The eight registered tools are `workspace_file`, `inspect_file`, `extract_conten
 - Uploaded binaries and versions are stored in IndexedDB.
 - No file is sent to a server by the application.
 - Human button clicks and WebMCP calls share the same operation functions and history model.
+- `Clear workspace` removes task files, versions, and history from IndexedDB without removing files already downloaded by the user.
 - Validation occurs at the file boundary; internal application state uses the browser and library guarantees directly.
 
 ## Run locally
 
 Requirements: Node.js 22.13 or newer.
 
-```bash
+```powershell
 npm install
 npm run samples
 npm run dev
@@ -41,7 +42,7 @@ The dev server prints the exact local URL. The included sample generator writes 
 
 ## Verify
 
-```bash
+```powershell
 npm run typecheck
 npm run lint
 npm test
@@ -52,12 +53,11 @@ Automated tests cover file routing, IndexedDB persistence, the stable WebMCP reg
 
 ## Demo flow
 
-1. Start in **Research Report** and call `workspace_file` with `{"action":"list"}`.
-2. Select `sales` through the same tool and call `extract_content`; observe bounded rows without a fake file version.
-3. Ask for `dataframe_query` or `dataframe_combine`, then run a declarative DuckDB profile, aggregation, join, or union without arbitrary SQL.
-4. Materialize the result as JSON, XLSX, or Parquet; the workbench creates and selects a derived local artifact.
-5. Select a DOCX, fill scoped template fields or update a table cell, then preview and validate its new version.
-6. Select a PDF, inspect its text layer and form fields, fill or flatten a form, merge an appendix, and validate the result.
+1. Open the empty quick workspace and drop a DOCX, PDF, spreadsheet, image, text file, presentation, or media file.
+2. Call `workspace_file` with `{"action":"list"}` and let the agent discover the file-specific capability.
+3. Inspect, patch, format, convert, preview, and validate through the same typed surface; derived artifacts remain addressable in the workspace.
+4. Download the deliverable, then call `workspace_file` with `{"action":"clear"}` or click **Clear workspace**.
+5. Use **Load sample workspace** only when a bundled example is useful for exploration.
 
 ## Intentional limits
 

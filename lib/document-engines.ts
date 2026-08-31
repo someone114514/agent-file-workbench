@@ -17,7 +17,7 @@ export type DocxModel = {
 };
 
 export type PdfModel = {
-  pages: Array<{ page: number; width: number; height: number; rotation: number }>;
+  pages: Array<{ page: number; width: number; height: number; rotation: number; annotations: number }>;
   properties: { title?: string; subject?: string; author?: string; keywords?: string };
   hasForm: boolean;
   fields: Array<{ name: string; type: string; readOnly: boolean }>;
@@ -30,26 +30,40 @@ export type PdfTextModel = {
 };
 
 export type DocumentPatch = {
-  action: 'replace' | 'redact' | 'fill_template' | 'set_table_cell' | 'append' | 'prepend' | 'set_properties' | 'rotate_pages' | 'delete_pages' | 'reorder_pages' | 'watermark' | 'fill_form' | 'set_cells';
+  action: 'replace' | 'redact' | 'fill_template' | 'set_table_cell' | 'set_table_cells' | 'append' | 'prepend' | 'insert_paragraphs' | 'delete_paragraphs' | 'set_paragraph_style' | 'remove_comments' | 'set_properties' | 'rotate_pages' | 'delete_pages' | 'reorder_pages' | 'watermark' | 'fill_form' | 'set_cells' | 'create_workbook';
   find?: string;
   replacement?: string;
   text?: string;
   scope?: { heading?: string; paragraph?: number };
+  paragraph?: number;
+  anchor?: string;
+  position?: 'before' | 'after';
+  style?: string;
+  paragraphs?: Array<{ text: string; style?: string; paragraph?: number; anchor?: string; position?: 'before' | 'after' }>;
+  paragraphTargets?: Array<{ paragraph?: number; anchor?: string }>;
   table?: number;
   row?: number;
   column?: number;
+  tableCells?: Array<{ table: number; row: number; column: number; text: string }>;
   pages?: number[];
   order?: number[];
   degrees?: number;
   opacity?: number;
   title?: string;
   subject?: string;
+  author?: string;
   keywords?: string;
   values?: Record<string, string>;
   formValues?: Record<string, string | boolean | string[]>;
   flatten?: boolean;
   sheet?: string;
-  cells?: Array<{ address: string; value?: string | number | boolean | null; formula?: string }>;
+  cells?: import('./dataframe-engine').SpreadsheetCell[];
+  sheetAction?: 'create' | 'rename' | 'delete' | 'configure';
+  newSheetName?: string;
+  freezeRows?: number;
+  freezeColumns?: number;
+  columnWidths?: Record<string, number>;
+  workbook?: import('./dataframe-engine').SpreadsheetWorkbookSpec;
 };
 
 export async function extractDocxModel(blob: Blob, limit = 100): Promise<DocxModel> {
@@ -97,7 +111,7 @@ export async function extractDocxModel(blob: Blob, limit = 100): Promise<DocxMod
 }
 
 export async function extractPdfModel(blob: Blob): Promise<PdfModel> {
-  const { PDFDocument } = await import('pdf-lib');
+  const { PDFDocument, PDFName } = await import('pdf-lib');
   const document = await PDFDocument.load(await blob.arrayBuffer(), { ignoreEncryption: true });
   const fields = document.getForm().getFields().map((field) => ({
     name: field.getName(),
@@ -105,12 +119,16 @@ export async function extractPdfModel(blob: Blob): Promise<PdfModel> {
     readOnly: field.isReadOnly(),
   }));
   return {
-    pages: document.getPages().map((page, index) => ({
-      page: index + 1,
-      width: Math.round(page.getWidth()),
-      height: Math.round(page.getHeight()),
-      rotation: page.getRotation().angle,
-    })),
+    pages: document.getPages().map((page, index) => {
+      const annotations = page.node.get(PDFName.of('Annots'));
+      return {
+        page: index + 1,
+        width: Math.round(page.getWidth()),
+        height: Math.round(page.getHeight()),
+        rotation: page.getRotation().angle,
+        annotations: annotations && typeof annotations === 'object' && 'size' in annotations ? Number((annotations as { size: () => number }).size()) : 0,
+      };
+    }),
     properties: {
       title: document.getTitle(),
       subject: document.getSubject(),
@@ -126,7 +144,7 @@ export async function extractPdfText(blob: Blob, limit = 20): Promise<PdfTextMod
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   pdfjs.GlobalWorkerOptions.workerSrc = typeof Worker === 'undefined' && typeof process !== 'undefined'
     ? `file:///${process.cwd().replaceAll('\\', '/')}/node_modules/pdfjs-dist/build/pdf.worker.min.mjs`
-    : new URL('../node_modules/pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
+    : (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default;
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(await blob.arrayBuffer()),
     useWorkerFetch: false,
@@ -167,6 +185,8 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
 
   if (patch.action === 'set_properties') {
     changes = await updateCoreProperties(zip, patch);
+  } else if (patch.action === 'remove_comments') {
+    changes = await removeDocxComments(zip);
   } else {
     const xml = await requiredZipText(zip, 'word/document.xml');
     const document = parseXml(xml, 'word/document.xml');
@@ -179,7 +199,7 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
       if (!changes) throw new Error(`The text “${patch.find}” was not found.`);
     } else if (patch.action === 'fill_template') {
       const values = Object.entries(patch.values ?? {});
-      if (!values.length) throw new Error('values is required for fill_template.');
+      if (!values.length && !patch.tableCells?.length) throw new Error('values or tableCells is required for fill_template.');
       for (const [key, value] of values) {
         let keyChanges = 0;
         for (const paragraph of scopedParagraphs(document, patch.scope)) {
@@ -188,7 +208,8 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
         changes += keyChanges;
         if (!keyChanges) warnings.push(`Template field {{${key}}} was not found.`);
       }
-      if (!changes) throw new Error('None of the supplied template fields were found.');
+      changes += setDocxTableCells(document, patch.tableCells ?? []);
+      if (!changes) throw new Error('None of the supplied template fields or table cells were updated.');
     } else if (patch.action === 'set_table_cell') {
       const tableNumber = requiredPositiveInteger(patch.table, 'table');
       const rowNumber = requiredPositiveInteger(patch.row, 'row');
@@ -202,6 +223,9 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
       if (!cell) throw new Error(`Column ${columnNumber} does not exist in table ${tableNumber}, row ${rowNumber}.`);
       setWordContainerText(document, cell, patch.text);
       changes = 1;
+    } else if (patch.action === 'set_table_cells') {
+      if (!patch.tableCells?.length) throw new Error('tableCells is required for set_table_cells.');
+      changes = setDocxTableCells(document, patch.tableCells);
     } else if (patch.action === 'append' || patch.action === 'prepend') {
       if (!patch.text?.trim()) throw new Error('text is required for append or prepend.');
       const body = document.getElementsByTagName('w:body')[0];
@@ -214,6 +238,35 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
         paragraphs.forEach((paragraph) => body.insertBefore(paragraph, first));
       }
       changes = paragraphs.length;
+    } else if (patch.action === 'insert_paragraphs') {
+      if (!patch.paragraphs?.length) throw new Error('paragraphs is required for insert_paragraphs.');
+      const indexedAnchors = patch.paragraphs.map((item) => item.paragraph == null ? undefined : resolveParagraphTarget(document, item.paragraph));
+      for (const [itemIndex, item] of patch.paragraphs.entries()) {
+        if (!item.text.trim()) throw new Error('Inserted paragraph text cannot be empty.');
+        const anchor = indexedAnchors[itemIndex] ?? resolveParagraphTarget(document, undefined, item.anchor);
+        const parent = anchor.parentNode;
+        if (!parent) throw new Error('The paragraph anchor has no parent node.');
+        const paragraph = createWordParagraph(document, item.text, item.style);
+        if ((item.position ?? 'after') === 'before') parent.insertBefore(paragraph, anchor);
+        else parent.insertBefore(paragraph, anchor.nextSibling);
+        changes += 1;
+      }
+    } else if (patch.action === 'delete_paragraphs') {
+      const targets = patch.paragraphTargets?.length ? patch.paragraphTargets : [{ paragraph: patch.paragraph, anchor: patch.anchor }];
+      if (!targets.length || (targets.length === 1 && targets[0].paragraph == null && targets[0].anchor == null)) throw new Error('paragraphTargets or paragraph/anchor is required for delete_paragraphs.');
+      const paragraphs = targets.map((target) => resolveParagraphTarget(document, target.paragraph, target.anchor));
+      for (const paragraph of paragraphs) {
+        paragraph.parentNode?.removeChild(paragraph);
+        changes += 1;
+      }
+    } else if (patch.action === 'set_paragraph_style') {
+      if (!patch.style?.trim()) throw new Error('style is required for set_paragraph_style.');
+      const targets = patch.paragraphTargets?.length ? patch.paragraphTargets : [{ paragraph: patch.paragraph, anchor: patch.anchor }];
+      if (!targets.length || (targets.length === 1 && targets[0].paragraph == null && targets[0].anchor == null)) throw new Error('paragraphTargets or paragraph/anchor is required for set_paragraph_style.');
+      for (const target of targets) {
+        setParagraphStyle(document, resolveParagraphTarget(document, target.paragraph, target.anchor), patch.style);
+        changes += 1;
+      }
     } else {
       throw new Error(`DOCX does not support patch action ${patch.action}.`);
     }
@@ -224,8 +277,56 @@ export async function patchDocx(blob: Blob, patch: DocumentPatch) {
   return { blob: output, changes, warnings };
 }
 
+function setDocxTableCells(document: XMLDocument, cells: NonNullable<DocumentPatch['tableCells']>) {
+  for (const update of cells) {
+    const tableNumber = requiredPositiveInteger(update.table, 'table');
+    const rowNumber = requiredPositiveInteger(update.row, 'row');
+    const columnNumber = requiredPositiveInteger(update.column, 'column');
+    const table = document.getElementsByTagName('w:tbl')[tableNumber - 1];
+    if (!table) throw new Error(`Table ${tableNumber} does not exist.`);
+    const row = table.getElementsByTagName('w:tr')[rowNumber - 1];
+    if (!row) throw new Error(`Row ${rowNumber} does not exist in table ${tableNumber}.`);
+    const cell = row.getElementsByTagName('w:tc')[columnNumber - 1];
+    if (!cell) throw new Error(`Column ${columnNumber} does not exist in table ${tableNumber}, row ${rowNumber}.`);
+    setWordContainerText(document, cell, update.text);
+  }
+  return cells.length;
+}
+
+async function removeDocxComments(zip: import('jszip')) {
+  const paths = Object.keys(zip.files);
+  let changes = 0;
+  for (const path of paths.filter((item) => /^word\/[^/]+\.xml$/.test(item) && !/comments|people/i.test(item))) {
+    const entry = zip.file(path);
+    if (!entry) continue;
+    const source = await entry.async('text');
+    const cleaned = source.replace(/<w:(?:commentRangeStart|commentRangeEnd|commentReference)\b[^>]*\/?>/g, '');
+    if (cleaned !== source) {
+      zip.file(path, cleaned);
+      changes += 1;
+    }
+  }
+  for (const path of paths.filter((item) => /^word\/(?:comments|commentsExtended|people)\d*\.xml$/i.test(item))) {
+    zip.remove(path);
+    changes += 1;
+  }
+  for (const path of paths.filter((item) => item === '[Content_Types].xml' || /^word\/_rels\/.*\.rels$/.test(item))) {
+    const entry = zip.file(path);
+    if (!entry) continue;
+    const source = await entry.async('text');
+    const cleaned = source
+      .replace(/<Override\b[^>]*(?:PartName="[^"]*(?:comments|people)[^"]*"|ContentType="[^"]*comments[^"]*")[^>]*\/?>/gi, '')
+      .replace(/<Relationship\b[^>]*(?:Target="[^"]*(?:comments|people)[^"]*"|Type="[^"]*comments[^"]*")[^>]*\/?>/gi, '');
+    if (cleaned !== source) {
+      zip.file(path, cleaned);
+      changes += 1;
+    }
+  }
+  return changes;
+}
+
 export async function patchPdf(blob: Blob, patch: DocumentPatch) {
-  const { degrees, PDFCheckBox, PDFDocument, PDFDropdown, PDFOptionList, PDFRadioGroup, PDFTextField, rgb, StandardFonts } = await import('pdf-lib');
+  const { degrees, PDFArray, PDFCheckBox, PDFDict, PDFDocument, PDFDropdown, PDFName, PDFOptionList, PDFRadioGroup, PDFTextField, rgb, StandardFonts } = await import('pdf-lib');
   let document = await PDFDocument.load(await blob.arrayBuffer());
   let changes = 0;
 
@@ -278,6 +379,7 @@ export async function patchPdf(blob: Blob, patch: DocumentPatch) {
   } else if (patch.action === 'set_properties') {
     if (patch.title != null) { document.setTitle(patch.title); changes += 1; }
     if (patch.subject != null) { document.setSubject(patch.subject); changes += 1; }
+    if (patch.author != null) { document.setAuthor(patch.author); changes += 1; }
     if (patch.keywords != null) { document.setKeywords(patch.keywords.split(',').map((value) => value.trim()).filter(Boolean)); changes += 1; }
   } else if (patch.action === 'fill_form') {
     const entries = Object.entries(patch.formValues ?? {});
@@ -286,7 +388,10 @@ export async function patchPdf(blob: Blob, patch: DocumentPatch) {
     for (const [name, value] of entries) {
       const field = form.getField(name);
       if (field instanceof PDFTextField) field.setText(String(value));
-      else if (field instanceof PDFCheckBox) Boolean(value) ? field.check() : field.uncheck();
+      else if (field instanceof PDFCheckBox) {
+        if (value) field.check();
+        else field.uncheck();
+      }
       else if (field instanceof PDFDropdown) field.select(String(value));
       else if (field instanceof PDFOptionList) field.select(Array.isArray(value) ? value.map(String) : String(value));
       else if (field instanceof PDFRadioGroup) field.select(String(value));
@@ -294,7 +399,22 @@ export async function patchPdf(blob: Blob, patch: DocumentPatch) {
       changes += 1;
     }
     form.updateFieldAppearances(await document.embedFont(StandardFonts.Helvetica));
-    if (patch.flatten) form.flatten();
+    if (patch.flatten) {
+      form.flatten();
+      // pdf-lib removes the field dictionary but older source PDFs may retain
+      // page annotation references. Remove only Widget entries (and dangling
+      // references), preserving unrelated link or markup annotations.
+      for (const page of document.getPages()) {
+        const annotations = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+        if (!annotations) continue;
+        for (let index = annotations.size() - 1; index >= 0; index -= 1) {
+          const annotation = annotations.lookupMaybe(index, PDFDict);
+          const subtype = annotation?.lookupMaybe(PDFName.of('Subtype'), PDFName);
+          if (!annotation || subtype?.toString() === '/Widget') annotations.remove(index);
+        }
+        if (!annotations.size()) page.node.delete(PDFName.of('Annots'));
+      }
+    }
   } else {
     throw new Error(`PDF does not support patch action ${patch.action}.`);
   }
@@ -476,8 +596,15 @@ function replaceAcrossRuns(paragraph: Element, find: string, replacement: string
   return matches.length;
 }
 
-function createWordParagraph(document: XMLDocument, text: string) {
+function createWordParagraph(document: XMLDocument, text: string, style?: string) {
   const paragraph = document.createElementNS(WORD_NS, 'w:p');
+  if (style) {
+    const properties = document.createElementNS(WORD_NS, 'w:pPr');
+    const paragraphStyle = document.createElementNS(WORD_NS, 'w:pStyle');
+    paragraphStyle.setAttribute('w:val', style);
+    properties.appendChild(paragraphStyle);
+    paragraph.appendChild(properties);
+  }
   const run = document.createElementNS(WORD_NS, 'w:r');
   const textNode = document.createElementNS(WORD_NS, 'w:t');
   textNode.setAttribute('xml:space', 'preserve');
@@ -485,6 +612,28 @@ function createWordParagraph(document: XMLDocument, text: string) {
   run.appendChild(textNode);
   paragraph.appendChild(run);
   return paragraph;
+}
+
+function resolveParagraphTarget(document: XMLDocument, paragraphNumber?: number, anchor?: string) {
+  const paragraphs = Array.from(document.getElementsByTagName('w:p'));
+  if (paragraphNumber != null) {
+    const index = requiredPositiveInteger(paragraphNumber, 'paragraph');
+    const paragraph = paragraphs[index - 1];
+    if (!paragraph) throw new Error(`Paragraph ${index} does not exist.`);
+    return paragraph;
+  }
+  if (anchor != null) {
+    const paragraph = paragraphs.find((item) => elementText(item) === anchor);
+    if (!paragraph) throw new Error(`Paragraph anchor “${anchor}” was not found.`);
+    return paragraph;
+  }
+  throw new Error('Provide paragraph or anchor to identify the target paragraph.');
+}
+
+function setParagraphStyle(document: XMLDocument, paragraph: Element, style: string) {
+  const properties = paragraph.getElementsByTagName('w:pPr')[0] ?? paragraph.insertBefore(document.createElementNS(WORD_NS, 'w:pPr'), paragraph.firstChild);
+  const paragraphStyle = properties.getElementsByTagName('w:pStyle')[0] ?? properties.appendChild(document.createElementNS(WORD_NS, 'w:pStyle'));
+  paragraphStyle.setAttribute('w:val', style);
 }
 
 function scopedParagraphs(document: XMLDocument, scope?: DocumentPatch['scope']) {

@@ -38,3 +38,7 @@ next-env.d.ts
 /work/
 /design-system/
 /tsconfig.tsbuildinfo
+
+# local deployment metadata and benchmark artifacts
+/.openai/
+/artifacts/
