@@ -86,7 +86,7 @@ The app targets a common semantic document subset rather than pixel-identical Mi
 | App Status | New |
 | Existing-project explanation | Not applicable — first commit is during the submission period |
 | Live URL | `https://agent-file-workbench.luo3407056424.chatgpt.site/?release=2` |
-| Public code repository | `https://github.com/someone114514/agent-file-workbench` |
+| Public code repository | `https://github.com/someone114514/agent-file-workbench/tree/webmcp-submission` |
 | Demo video | `<PUBLIC_YOUTUBE_URL>` — upload `artifacts/competition-video-motion-v5/agent-file-workbench-motion-v7.mp4`; publish with the matching `agent-file-workbench-motion-v7.srt` subtitles |
 | Learning level | Significant |
 | AI value for career | Yes |
@@ -122,7 +122,7 @@ The workspace should return `[]` after clear, while the downloaded deliverable r
 
 ## Submission blockers before filling
 
-- Public repository must be updated to the final tested source state: `https://github.com/someone114514/agent-file-workbench` (public, MIT license).
+- Final tested source is published on the public `webmcp-submission` branch: `https://github.com/someone114514/agent-file-workbench/tree/webmcp-submission` (MIT license).
 - A public YouTube demo URL is required by the rules; paste it only after the V7 upload is public.
 - Country of residence is required and must be entered truthfully because the rules have eligibility restrictions.
 - The terms-and-conditions checkbox should remain unchecked until the entrant personally reviews and accepts the rules.
