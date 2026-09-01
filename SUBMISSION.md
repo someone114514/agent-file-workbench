@@ -1,6 +1,6 @@
-# WebMCP Challenge submission draft
+# WebMCP Challenge submission reference
 
-This file is the English copy prepared for the Devpost submission form. Values in angle brackets are the only items that still require the entrant's confirmation or an external URL.
+This file records the final English copy and public links used for the Devpost submission.
 
 ## Project overview
 
@@ -81,13 +81,12 @@ The app targets a common semantic document subset rather than pixel-identical Mi
 
 | Devpost field | Prepared value |
 | --- | --- |
-| Submitter Type | Individual (confirm) |
-| Country of residence | `<CONFIRM_COUNTRY_OF_RESIDENCE>` |
+| Submitter Type | Individual |
 | App Status | New |
 | Existing-project explanation | Not applicable — first commit is during the submission period |
-| Live URL | `https://agent-file-workbench.luo3407056424.chatgpt.site/?release=2` |
+| Live URL | `https://agent-file-workbench.luo3407056424.chatgpt.site/` |
 | Public code repository | `https://github.com/someone114514/agent-file-workbench/tree/webmcp-submission` |
-| Demo video | `<PUBLIC_YOUTUBE_URL>` — upload `artifacts/competition-video-motion-v5/agent-file-workbench-motion-v7.mp4`; publish with the matching `agent-file-workbench-motion-v7.srt` subtitles |
+| Demo video | `https://youtu.be/QSpG98afvOY` |
 | Learning level | Significant |
 | AI value for career | Yes |
 
@@ -118,11 +117,10 @@ The workspace should return `[]` after clear, while the downloaded deliverable r
 - Duration: 1:46 (under the three-minute limit)
 - Audio: English narration; no background music
 - YouTube title: `Agent File Workbench — WebMCP browser runtime for agent file work`
-- YouTube description: `Agent File Workbench gives agents a typed WebMCP file surface inside a disposable local browser workspace. This demo shows workspace_file, inspect_file, patch_document, convert_file, validate_file, and render_preview collaborating on one client packet. Live app: https://agent-file-workbench.luo3407056424.chatgpt.site/?release=2  Source: https://github.com/someone114514/agent-file-workbench`
+- YouTube description: `Agent File Workbench gives agents a typed WebMCP file surface inside a disposable local browser workspace. This demo shows workspace_file, inspect_file, patch_document, convert_file, validate_file, and render_preview collaborating on one client packet.`
 
-## Submission blockers before filling
+## Submission status
 
-- Final tested source is published on the public `webmcp-submission` branch: `https://github.com/someone114514/agent-file-workbench/tree/webmcp-submission` (MIT license).
-- A public YouTube demo URL is required by the rules; paste it only after the V7 upload is public.
-- Country of residence is required and must be entered truthfully because the rules have eligibility restrictions.
-- The terms-and-conditions checkbox should remain unchecked until the entrant personally reviews and accepts the rules.
+- The tested source is public on the `webmcp-submission` branch under the MIT license.
+- The public demo video and live app URLs above are the links entered in Devpost.
+- Participant-only eligibility fields are completed directly in Devpost and are intentionally not duplicated in this public file.
